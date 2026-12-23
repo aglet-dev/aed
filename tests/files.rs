@@ -508,7 +508,7 @@ mod unix {
             }
         };
         if cfg!(target_vendor = "apple") {
-            run("chmod", &["+a", "everyone deny delete", A]);
+            run("chmod", &["+a", "everyone deny execute", A]);
             run("chmod", &["+a", "nobody allow read,write", A]);
         } else if common::has_program("setfacl") {
             run("setfacl", &["-m", "u:12345:rw,g:54321:r", A]);
@@ -523,6 +523,16 @@ mod unix {
         let output = workspace.apply(&[A], "@@ append\nb\n");
         assert_eq!(output.exit, 0, "{}", output.text());
         assert_eq!(show(), before);
+        if cfg!(target_vendor = "apple") {
+            // To replace a file is to delete the old one.
+            run("chmod", &["+a", "everyone deny delete", A]);
+            let output = workspace.apply(&[A], "@@ append\nc\n");
+            assert_eq!(output.exit, 5, "{}", output.text());
+            assert!(output.text().contains("access list"), "{}", output.text());
+            assert_eq!(workspace.files().len(), 1, "nothing is left behind");
+            assert_eq!(workspace.text(A), "a\nb\n");
+            run("chmod", &["-N", A]);
+        }
     }
 }
 

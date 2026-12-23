@@ -73,6 +73,29 @@ pub fn create(path: &Path, is_replacing: bool) -> io::Result<File> {
     options.open(path)
 }
 
+/// Fails if an access list forbids to delete the file. Then it could not be
+/// replaced, and copies with the same list could not be removed.
+#[cfg(target_vendor = "apple")]
+pub fn check_replaceable(path: &Path) -> io::Result<()> {
+    /// From `sys/unistd.h`.
+    const DELETE_OK: libc::c_int = 1 << 12;
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the path is a string that ends with NUL.
+    match check(unsafe { libc::access(path.as_ptr(), DELETE_OK) }) {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+            Err(io::Error::other(
+                "cannot be replaced: its access list, or that of its directory, forbids to delete it",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub fn check_replaceable(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Permissions, owner, access lists and extended attributes. Fails if one of
 /// them cannot be kept.
 pub fn copy_metadata(from: &Path, to: &File) -> io::Result<()> {

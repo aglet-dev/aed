@@ -131,6 +131,11 @@ pub fn create(path: &Path, _is_replacing: bool) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
+/// `ReplaceFile` asks for the right itself.
+pub fn check_replaceable(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// `ReplaceFileW` keeps access lists and attributes by itself.
 pub fn copy_metadata(_from: &Path, _to: &File) -> io::Result<()> {
     Ok(())

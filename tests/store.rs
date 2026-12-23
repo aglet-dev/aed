@@ -219,11 +219,15 @@ fn child() {
 }
 
 /// Ends the program at once, without any cleaning up.
-fn kill() {
+fn kill() -> ! {
     #[cfg(unix)]
     // SAFETY: the call only sends a signal.
     unsafe {
         libc::kill(libc::getpid(), libc::SIGKILL);
+        // It can take a moment to arrive.
+        loop {
+            libc::pause();
+        }
     }
     #[cfg(windows)]
     std::process::abort();

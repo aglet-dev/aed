@@ -259,6 +259,8 @@ fn prepare(
     let parent = change.path.parent().unwrap_or(Path::new("."));
     if change.before.is_none() {
         make_directories(parent, directories)?;
+    } else {
+        system::check_replaceable(change.path)?;
     }
     hook(Step::Create(index))?;
     let path = beside(change.path, "tmp");
