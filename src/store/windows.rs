@@ -5,9 +5,11 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION,
+    ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_REMOVE_REPLACED, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK,
@@ -34,6 +36,29 @@ pub fn open(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("is not a regular file"));
     }
     File::open(path)
+}
+
+/// Whether the error can go away by itself: while another program replaces the
+/// file, it cannot be opened, and for a moment it is not there.
+pub fn is_passing(error: &io::Error, path: &Path) -> bool {
+    let code = error.raw_os_error().unwrap_or_default() as u32;
+    match code {
+        ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED => !path.is_dir(),
+        ERROR_FILE_NOT_FOUND => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return false;
+            };
+            let ending = format!("-{}.{}", name.to_string_lossy(), super::BACKUP);
+            fs::read_dir(parent).is_ok_and(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with(super::PREFIX) && name.ends_with(&ending)
+                })
+            })
+        }
+        _ => false,
+    }
 }
 
 /// Returns `false` if another program has the lock.
@@ -121,6 +146,24 @@ pub fn back_up(_path: &Path, backup: &Path) -> io::Result<bool> {
 }
 
 pub fn replace(path: &Path, new: &Path, backup: Option<&Path>) -> io::Result<()> {
+    // Programs that search for viruses open new files for a moment.
+    const TRIES: u32 = 20;
+    for _ in 1..TRIES {
+        let result = replace_once(path, new, backup);
+        let code = result.as_ref().err().and_then(io::Error::raw_os_error);
+        let is_passing = matches!(
+            code.unwrap_or_default() as u32,
+            ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED | ERROR_UNABLE_TO_REMOVE_REPLACED
+        );
+        if !is_passing {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    replace_once(path, new, backup)
+}
+
+fn replace_once(path: &Path, new: &Path, backup: Option<&Path>) -> io::Result<()> {
     let backup_name = backup.map(wide);
     let backup_name = backup_name
         .as_ref()

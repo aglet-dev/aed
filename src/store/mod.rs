@@ -28,9 +28,12 @@ use windows as system;
 
 /// How long to wait for another program that has locked a file.
 const MAX_WAIT: Duration = Duration::from_secs(10);
+/// How long to wait for a file that is just being replaced.
+const MAX_PASSING: Duration = Duration::from_secs(2);
 /// Backups this old were left by a program that was killed.
 const LEFT_OVER_AFTER: Duration = Duration::from_secs(60);
 const PREFIX: &str = ".aed-";
+const BACKUP: &str = "bak";
 
 /// A file that no other aed can change until this is dropped.
 #[derive(Debug)]
@@ -40,9 +43,16 @@ pub struct Locked {
 
 /// Opens a file and locks it. Without `is_locking`, it is only opened.
 pub fn open(path: &Path, is_locking: bool) -> io::Result<Locked> {
-    let deadline = Instant::now() + MAX_WAIT;
+    let start = Instant::now();
+    let deadline = start + MAX_WAIT;
     loop {
-        let file = system::open(path)?;
+        let file = match system::open(path) {
+            Err(error) if start.elapsed() < MAX_PASSING && system::is_passing(&error, path) => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            result => result?,
+        };
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("is not a regular file"));
         }
@@ -264,7 +274,7 @@ fn prepare(
     drop(file);
     if change.before.is_some() {
         hook(Step::Backup(index))?;
-        let backup = beside(change.path, "bak");
+        let backup = beside(change.path, BACKUP);
         if system::back_up(change.path, &backup)? {
             prepared.backup = Some(backup);
         }
@@ -360,7 +370,7 @@ pub fn left_over(directory: &Path) -> Vec<PathBuf> {
                 return false;
             };
             let time = rest.split('-').next().and_then(|time| time.parse().ok());
-            name.ends_with(".bak")
+            name.ends_with(&format!(".{BACKUP}"))
                 && time.is_some_and(|time: u64| time + LEFT_OVER_AFTER.as_secs() < now)
         })
         .map(|entry| entry.path())

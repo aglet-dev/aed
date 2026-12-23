@@ -1,6 +1,7 @@
 //! XML with the position of every element.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Debug)]
@@ -291,14 +292,14 @@ pub fn read_path(path: &str) -> Result<Path, String> {
     })
 }
 
-/// Indexes of the elements that a path leads to.
+/// Indexes of the elements that a path leads to, in order.
 pub fn find(text: &str, xml: &Xml, path: &Path) -> Vec<usize> {
     let mut found = vec![0];
     for (depth, step) in path.steps.iter().enumerate() {
         let is_anywhere = depth == 0 && path.is_anywhere;
         let mut next = Vec::new();
         for (index, element) in xml.elements.iter().enumerate().skip(1) {
-            let fits = (is_anywhere || found.contains(&element.parent))
+            let fits = (is_anywhere || found.binary_search(&element.parent).is_ok())
                 && (step.name == "*" || step.name == element.name);
             if fits {
                 next.push(index);
@@ -315,18 +316,11 @@ pub fn find(text: &str, xml: &Xml, path: &Path) -> Vec<usize> {
                 }),
                 // Among those with the same parent.
                 Condition::Position(position) => {
-                    let mut seen: Vec<(usize, usize)> = Vec::new();
+                    let mut seen: HashMap<usize, usize> = HashMap::new();
                     next.retain(|index| {
-                        let parent = xml.elements[*index].parent;
-                        let count = match seen.iter_mut().find(|(known, _)| *known == parent) {
-                            Some((_, count)) => count,
-                            None => {
-                                seen.push((parent, 0));
-                                &mut seen.last_mut().expect("it was just added").1
-                            }
-                        };
+                        let count = seen.entry(xml.elements[*index].parent).or_default();
                         *count += 1;
-                        count == position
+                        *count == *position
                     });
                 }
             }

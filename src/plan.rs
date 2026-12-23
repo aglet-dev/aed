@@ -16,11 +16,12 @@ use regex::RegexBuilder;
 use crate::document::{Document, Patch};
 use crate::guard::is_same_path;
 use crate::json::{self, Lookup, New};
+use crate::markdown;
 use crate::nearest;
 use crate::problem::{Candidate, Code, Problem};
 use crate::script::{Action, Body, Count, Edit, Op, Scope, Search, Target};
 use crate::template;
-use crate::{markdown, xml};
+use crate::xml::{self, Xml};
 
 /// Places that are listed when there are more than expected.
 const MAX_CANDIDATES: usize = 5;
@@ -37,6 +38,7 @@ pub struct Source {
     /// `None` if there is no such file yet.
     pub document: Option<Document>,
     parsed: OnceCell<Option<Parsed>>,
+    xml: OnceCell<Result<Xml, String>>,
 }
 
 impl Source {
@@ -45,6 +47,7 @@ impl Source {
             shown,
             document,
             parsed: OnceCell::new(),
+            xml: OnceCell::new(),
         }
     }
 
@@ -56,6 +59,10 @@ impl Source {
     fn parsed(&self) -> Option<&Parsed> {
         let parse = || syntax::parse_text(Path::new(&self.shown), self.text()).ok();
         self.parsed.get_or_init(parse).as_ref()
+    }
+
+    fn xml(&self) -> Result<&Xml, &String> {
+        self.xml.get_or_init(|| xml::parse(self.text())).as_ref()
     }
 
     /// The function or type that a line is in.
@@ -1407,14 +1414,14 @@ impl<'a> Planner<'a> {
         };
         let document = self.document(source)?;
         let text = document.text();
-        let file = match xml::parse(text) {
+        let file = match self.sources[source].xml() {
             Ok(file) => file,
             Err(message) => {
                 let message = format!("is no well-formed XML: {message}");
                 return self.fail(source, Problem::usage(message));
             }
         };
-        let found = xml::find(text, &file, &parsed_path);
+        let found = xml::find(text, file, &parsed_path);
         let index = match found.as_slice() {
             [index] => *index,
             [] => {
@@ -1478,7 +1485,7 @@ impl<'a> Planner<'a> {
         }
         let patch = match action {
             Action::Text => {
-                if xml::children(&file, index).next().is_some() {
+                if xml::children(file, index).next().is_some() {
                     let message = format!(
                         "'{path}' has other elements in it; replace all of it with 'xml set'"
                     );
@@ -1586,9 +1593,11 @@ impl<'a> Planner<'a> {
     fn finish_xml(&mut self) {
         for ((source, index), added) in std::mem::take(&mut self.xml) {
             let text = self.sources[source].text();
-            let Ok(file) = xml::parse(text) else { continue };
+            let Ok(file) = self.sources[source].xml() else {
+                continue;
+            };
             let bodies: Vec<&[String]> = added.iter().map(|(_, body)| body.as_slice()).collect();
-            let (range, new) = xml::append(text, &file, index, &bodies);
+            let (range, new) = xml::append(text, file, index, &bodies);
             let edits: Vec<usize> = added.iter().map(|(edit, _)| *edit).collect();
             self.patches[source].push(Patch {
                 start: range.start,

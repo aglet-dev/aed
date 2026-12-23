@@ -24,6 +24,12 @@ pub fn open(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// Whether the error can go away by itself. A name always leads to a file here,
+/// even while it is replaced.
+pub fn is_passing(_error: &io::Error, _path: &Path) -> bool {
+    false
+}
+
 /// Returns `false` if another program has the lock.
 pub fn lock(file: &File) -> io::Result<bool> {
     // SAFETY: the descriptor is open.
