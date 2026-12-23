@@ -45,25 +45,33 @@ pub fn is_passing(error: &io::Error, path: &Path) -> bool {
     let code = error.raw_os_error().unwrap_or_default() as u32;
     match code {
         ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED => !path.is_dir(),
-        ERROR_FILE_NOT_FOUND if path.exists() => true,
-        ERROR_FILE_NOT_FOUND => {
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                return false;
-            };
-            // Its backup or its new content, under the names of `beside`.
-            let middle = format!("-{}.", name.to_string_lossy());
-            let is_beside = fs::read_dir(parent).is_ok_and(|entries| {
-                entries.filter_map(Result::ok).any(|entry| {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    name.starts_with(super::PREFIX) && name.contains(&middle)
-                })
-            });
-            // It can be back by now.
-            is_beside || path.exists()
-        }
+        // Another aed can end and the next one begin between two looks, so one
+        // is not enough.
+        ERROR_FILE_NOT_FOUND => (0..5).any(|_| {
+            let is_there = is_there_or_replaced(path);
+            if !is_there {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            is_there
+        }),
         _ => false,
     }
+}
+
+/// Whether the directory has the file, or its backup or new content, under the
+/// names of `beside`.
+fn is_there_or_replaced(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_lowercase();
+    let middle = format!("-{name}.");
+    fs::read_dir(parent).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let other = entry.file_name().to_string_lossy().to_lowercase();
+            other == name || (other.starts_with(super::PREFIX) && other.contains(&middle))
+        })
+    })
 }
 
 /// Returns `false` if another program has the lock.

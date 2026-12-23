@@ -61,10 +61,14 @@ fn catalogue() -> String {
 #[test]
 #[ignore = "measures time, needs a release build"]
 fn small_file() {
-    let content: String = (0..1000).map(|n| format!("fn line_{n}() {{}}\n")).collect();
+    let content: String = (0..200).map(|n| format!("fn line_{n}() {{}}\n")).collect();
     let workspace = Workspace::with(&[("a.rs", content.as_bytes())]);
     measure("small file", Duration::from_millis(10), 200, |run| {
-        let input = format!("@@ replace\nline_{run}()\n@@ with\nnew_{run}()\n");
+        let line = run % 200;
+        if line == 0 {
+            workspace.put("a.rs", &content);
+        }
+        let input = format!("@@ replace\nline_{line}()\n@@ with\nnew_{line}()\n");
         timed(0, || workspace.apply(&["a.rs"], &input))
     });
 }
