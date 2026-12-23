@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::problem::{Code, Problem};
+use crate::store;
 
 const LOCK_FILES: [&str; 25] = [
     "bun.lock",
@@ -195,7 +196,7 @@ fn resolve(path: &Path) -> Result<PathBuf, Problem> {
     if path.as_os_str().is_empty() {
         return Err(Problem::usage("a path is empty"));
     }
-    match fs::canonicalize(path) {
+    match store::resolve(path) {
         Ok(real) => return Ok(real),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(failed(error)),

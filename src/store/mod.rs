@@ -74,6 +74,23 @@ pub fn open(path: &Path, is_locking: bool) -> io::Result<Locked> {
     }
 }
 
+/// The path without symbolic links.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let start = Instant::now();
+    loop {
+        match fs::canonicalize(path) {
+            Err(error)
+                if error.kind() != io::ErrorKind::NotFound
+                    && start.elapsed() < MAX_PASSING
+                    && system::is_passing(&error, path) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
 impl Locked {
     pub fn read(&mut self, max: u64) -> io::Result<Vec<u8>> {
         let length = self.file.metadata()?.len();

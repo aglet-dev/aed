@@ -38,12 +38,14 @@ pub fn open(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-/// Whether the error can go away by itself: while another program replaces the
-/// file, it cannot be opened, and for a moment it is not there.
+/// Whether the error can go away by itself, or already has: while another
+/// program replaces the file, it cannot be opened, and for a moment it is not
+/// there.
 pub fn is_passing(error: &io::Error, path: &Path) -> bool {
     let code = error.raw_os_error().unwrap_or_default() as u32;
     match code {
         ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED => !path.is_dir(),
+        ERROR_FILE_NOT_FOUND if path.exists() => true,
         ERROR_FILE_NOT_FOUND => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 return false;
@@ -98,10 +100,9 @@ fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
 pub fn is_same_file(file: &File, path: &Path) -> io::Result<bool> {
     let now = match File::open(path) {
         Ok(now) => now,
-        // Between two steps of another aed.
-        Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
-            return Ok(false);
-        }
+        // Another aed is just replacing it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if is_passing(&error, path) => return Ok(false),
         Err(error) => return Err(error),
     };
     let (open, now) = (information(file)?, information(&now)?);

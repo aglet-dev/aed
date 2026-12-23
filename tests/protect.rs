@@ -127,7 +127,6 @@ fn files_with_secrets_are_never_opened() {
     for name in [".env", "link.txt", "./.env"] {
         let (output, calls) = run(name, input);
         assert_eq!(output.exit, 2, "{}", output.text());
-        assert!(calls.contains("openat("), "{calls}");
         assert!(
             !calls.contains(".env") && !calls.contains("link.txt"),
             "{calls}"

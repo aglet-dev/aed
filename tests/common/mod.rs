@@ -45,7 +45,7 @@ impl Workspace {
         let path = std::env::temp_dir().join(name);
         fs::create_dir_all(&path).unwrap();
         // The directory for temporary files is a link on macOS.
-        let path = fs::canonicalize(path).unwrap();
+        let path = aed::guard::plain(&fs::canonicalize(path).unwrap());
         Self { path }
     }
 

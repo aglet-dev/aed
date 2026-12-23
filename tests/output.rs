@@ -368,6 +368,10 @@ fn help_and_mistakes_in_the_arguments() {
     assert_eq!(workspace.run(&none, "").exit, 2);
     let output = workspace.run(&["apply", "a.txt", "--mark", "a b"], "@@ append\nx\n");
     assert_eq!(output.exit, 2);
+    let output = workspace.run(&["replace", "a.txt", "a", "b"], "");
+    assert_eq!(output.exit, 2);
+    let hint = "aed replace OLD NEW a.txt";
+    assert!(output.error.contains(hint), "{}", output.error);
     let mut command = workspace.command();
     command.args(["diff", "a.txt"]).env("AED_MAX_CHARS", "many");
     assert_eq!(common::run(&mut command, b"@@ append\nx\n").exit, 2);

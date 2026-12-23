@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use aed::problem::Problem;
@@ -178,6 +178,16 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
         } => {
             if old.is_empty() {
                 return Err(fail("the text to replace is empty".to_owned()));
+            }
+            // As with other tools for editing, where the file comes first.
+            let is_there = |name: &Path| name.exists();
+            if let [last] = files.as_slice()
+                && !is_there(last)
+                && is_there(Path::new(&old))
+            {
+                return Err(fail(format!(
+                    "the files come last: aed replace OLD NEW {old}"
+                )));
             }
             let count = match count {
                 Some(0) => return Err(fail("--count has to be 1 or more".to_owned())),
