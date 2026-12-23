@@ -37,16 +37,55 @@ src/main.rs | +1 -0
 It is the counterpart of [ard](https://github.com/aglet-dev/ard), which reads code within
 a character budget.
 
-**Status: there is no release yet.** Build it from source as shown below.
+**Status: early release.** Input and output may still change before 1.0.
 
 ## Installing
 
-Packages for Linux, macOS and Windows will be on the
-[releases](https://github.com/aglet-dev/aed/releases) page. Each holds one program that
-needs nothing else.
+Download the package for your system from the
+[releases](https://github.com/aglet-dev/aed/releases). It holds one program that needs
+nothing else.
 
-To build it, you need a current [Rust](https://rustup.rs), a C compiler, and git 2.42 or
-newer, because the repository uses SHA-256:
+| System | Package |
+| :-- | :-- |
+| Linux, x86_64 | `x86_64-unknown-linux-musl.tar.gz`, for every distribution |
+| macOS, Apple silicon | `aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `x86_64-apple-darwin.tar.gz` |
+| Windows, x86_64 | `x86_64-pc-windows-msvc.zip` |
+
+There is also a `x86_64-unknown-linux-gnu` package. It needs glibc 2.39, as in Ubuntu
+24.04, and has no advantage otherwise.
+
+On Linux and macOS:
+
+```sh
+version=0.1.0
+target=x86_64-unknown-linux-musl   # or the one for your Mac
+url=https://github.com/aglet-dev/aed/releases/download/v$version
+curl -fLO "$url/aed-$version-$target.tar.gz"
+curl -fLO "$url/SHA256SUMS"
+# On macOS: shasum -a 256 instead of sha256sum
+grep "$target.tar.gz" SHA256SUMS | sha256sum -c -
+tar -xzf "aed-$version-$target.tar.gz"
+mkdir -p ~/.local/bin
+mv "aed-$version-$target/aed" ~/.local/bin/
+```
+
+On Windows, compare the output of `Get-FileHash aed-0.1.0-x86_64-pc-windows-msvc.zip` with
+the line in `SHA256SUMS`, unpack the file and move `aed.exe` to a directory on `PATH`.
+
+`~/.local/bin` has to be on `PATH`. If `aed --version` is not found, add
+`export PATH="$HOME/.local/bin:$PATH"` to the startup file of your shell.
+
+**The programs are not signed or notarized.** macOS refuses to open one that a browser
+downloaded, because it cannot check who made it. A file fetched with `curl` as above is not
+marked that way and runs. If you used a browser, compare the checksum first, then remove the
+mark with `xattr -d com.apple.quarantine ~/.local/bin/aed`. Windows may show a SmartScreen
+warning for the same reason.
+
+### From source
+
+You need a current [Rust](https://rustup.rs), a C compiler, and git 2.42 or newer, because
+the repository uses SHA-256:
 
 ```sh
 git clone --recurse-submodules https://github.com/aglet-dev/aed
