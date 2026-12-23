@@ -64,6 +64,8 @@ jobs:
 
   test:
     needs: version
+    # A pull request is tested by the other workflow.
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/ci.yml
 
   package:

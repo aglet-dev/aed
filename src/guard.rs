@@ -206,7 +206,7 @@ fn resolve(path: &Path) -> Result<PathBuf, Problem> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(failed(error)),
     }
-    if fs::symlink_metadata(path).is_ok() {
+    if fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink()) {
         return Err(Problem::new(
             Code::Io,
             "is a symbolic link to something that does not exist",

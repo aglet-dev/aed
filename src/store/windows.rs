@@ -50,14 +50,17 @@ pub fn is_passing(error: &io::Error, path: &Path) -> bool {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 return false;
             };
-            let ending = format!("-{}.{}", name.to_string_lossy(), super::BACKUP);
-            fs::read_dir(parent).is_ok_and(|entries| {
+            // Its backup or its new content, under the names of `beside`.
+            let middle = format!("-{}.", name.to_string_lossy());
+            let is_beside = fs::read_dir(parent).is_ok_and(|entries| {
                 entries.filter_map(Result::ok).any(|entry| {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
-                    name.starts_with(super::PREFIX) && name.ends_with(&ending)
+                    name.starts_with(super::PREFIX) && name.contains(&middle)
                 })
-            })
+            });
+            // It can be back by now.
+            is_beside || path.exists()
         }
         _ => false,
     }
