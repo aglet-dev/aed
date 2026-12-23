@@ -786,9 +786,9 @@ impl<'a> Planner<'a> {
                 );
             }
         }
-        for source in 0..self.sources.len() {
-            if let Some(line) = line_in(source, &search.text) {
-                let other = &self.sources[source].shown;
+        for (index, source) in self.sources.iter().enumerate() {
+            if let Some(line) = line_in(index, &search.text) {
+                let other = &source.shown;
                 return plain(format!("not found, but it is in {other} at line {line}"));
             }
         }
