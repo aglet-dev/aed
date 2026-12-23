@@ -515,8 +515,8 @@ impl<'a> Planner<'a> {
                     return Ok((first.start, first.end));
                 }
                 let message = format!(
-                    "'{name}' is the name of {}: {}. Take one, as in 'in {name}@{}'\",
-                    plural(selected.len(), \"symbol\"),
+                    "'{name}' is the name of {}: {}. Take one, as in 'in {name}@{}'",
+                    plural(selected.len(), "symbol"),
                     show(selected),
                     first.start
                 );
