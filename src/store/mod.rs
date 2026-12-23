@@ -82,17 +82,23 @@ pub fn open(path: &Path, is_locking: bool) -> io::Result<Locked> {
 /// The path without symbolic links.
 pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     let start = Instant::now();
+    let is_ours = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().starts_with(PREFIX)
+    };
     loop {
-        match fs::canonicalize(path) {
-            Err(error)
-                if error.kind() != io::ErrorKind::NotFound
-                    && start.elapsed() < MAX_PASSING
-                    && system::is_passing(&error, path) =>
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            result => return result,
+        let result = fs::canonicalize(path);
+        let is_passing = match &result {
+            // Windows opens the file and then asks for its name. In between,
+            // another aed can make it a backup.
+            Ok(real) => is_ours(real) && !is_ours(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => system::is_passing(error, path),
+        };
+        if !is_passing || start.elapsed() > MAX_PASSING {
+            return result;
         }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
