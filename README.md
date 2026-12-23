@@ -1,6 +1,266 @@
 # aed
 
-Agent Edit: a command-line tool that lets AI agents edit files by exact text,
-several places at once, all or nothing.
+Agent Edit: a command-line tool that lets AI agents edit files by exact text, several
+places at once, all or nothing.
 
-**Status: in development.** There is no release yet.
+```console
+$ aed apply src/limits.rs src/main.rs <<'AED'
+@@ file src/limits.rs
+@@ replace in Limits::admits
+lines < self.lines
+@@ with
+lines <= self.lines
+@@ file src/main.rs
+@@ before
+use std::io;
+@@ insert
+use limits::Limits;
+AED
+applied 2 edits in 2 files, +2 -1
+src/limits.rs | +1 -1
+@@ method Limits::admits
+  13 -         lines < self.lines
+  13 +         lines <= self.lines
+src/main.rs | +1 -0
+   1 + use limits::Limits;
+```
+
+- **Text goes in as it is.** Nothing has to be escaped for the shell, for Python or for a
+  regular expression.
+- **It is checked before anything is written.** Each text has to be there exactly once, or
+  as often as you say. If one edit does not fit, no file changes, and all problems are
+  listed at once, each with the nearest place in the file.
+- **All files change, or none.** If writing fails, what was written is put back.
+- **The rest of a file stays as it is**, byte by byte: line breaks, encoding, byte order
+  mark, the end of the file, permissions, owner and access lists.
+
+It is the counterpart of [ard](https://github.com/aglet-dev/ard), which reads code within
+a character budget.
+
+**Status: there is no release yet.** Build it from source as shown below.
+
+## Installing
+
+Packages for Linux, macOS and Windows will be on the
+[releases](https://github.com/aglet-dev/aed/releases) page. Each holds one program that
+needs nothing else.
+
+To build it, you need a current [Rust](https://rustup.rs), a C compiler, and git 2.42 or
+newer, because the repository uses SHA-256:
+
+```sh
+git clone --recurse-submodules https://github.com/aglet-dev/aed
+cd aed
+cargo build --release --locked
+mkdir -p ~/.local/bin
+cp target/release/aed ~/.local/bin/
+```
+
+ard is a submodule in `vendor/ard`. If it is missing, run `git submodule update --init`.
+
+## Use by agents
+
+`aed --help` tells an agent all it needs. A few lines in its instructions, such as
+`CLAUDE.md` or `AGENTS.md`, make it use `aed` from the start:
+
+````text
+Edit files with `aed`, not python or `sed -i`. No need to read the file first.
+
+  aed apply a.rs b.rs <<'AED'
+  @@ file a.rs
+  @@ replace
+  exact old text
+  @@ with
+  new text
+  AED
+
+Each edit must match exactly once; `@@ replace 5` or `@@ replace all` for more.
+Nothing is written unless every edit matches. One short change:
+`aed replace 'old' 'new' file`. Run `aed --help` once for the other edits.
+````
+
+The files that can change are all in the first line of the command, so that whoever
+approves it sees them. In Claude Code, these rules also match commands with a heredoc of
+many lines:
+
+| Rule | Effect |
+| :-- | :-- |
+| `Bash(aed diff *)` | Allows previews, which change nothing |
+| `Bash(aed apply *)`, `Bash(aed replace *)` | Allow or ask for changes |
+
+**Rules that deny `Edit` for a file do not hold for `aed`**, nor for `python` or any other
+program. If you protect files that way, add a `Bash` rule or a hook.
+
+## Edits
+
+A line that starts with `@@ ` and a known word is a directive. All lines up to the next
+one are its text.
+
+| Edit | Text that follows |
+| :-- | :-- |
+| `@@ replace` | Old text, `@@ with`, new text. Can be a part of a line |
+| `@@ delete` | Text to delete. Whole lines go without leaving an empty one |
+| `@@ before`, `@@ after` | Text to find, `@@ insert`, whole lines to put above or below it |
+| `@@ block` | First lines, `@@ to`, last lines, `@@ with`, new text |
+| `@@ regex` | [Pattern](https://docs.rs/regex/latest/regex/#syntax), `@@ with`, new text with `$1` or `${1}` for a group. `${name}` is plain text |
+| `@@ lines 42-97` | Old text of these lines, `@@ with`, new text. The first lines, `@@ to` and the last ones are enough |
+| `@@ append` | Lines for the end of the file |
+| `@@ create` | Content of a new file |
+| `@@ section ## Usage` | A new Markdown section with its heading, in place of the old one and those below it |
+| `@@ json set PATH` | A JSON value for a key, new or not |
+| `@@ json text PATH` | The same for a string, given without quotes and escapes |
+| `@@ json add PATH` | A JSON value for the end of an array |
+| `@@ json delete PATH` | Nothing |
+| `@@ xcstrings LANGUAGE KEY` | A translation in a string catalog of Xcode |
+| `@@ xml text PATH` | Text of an element or, with `/@name` at the end, an attribute |
+| `@@ xml set PATH`, `@@ xml add PATH` | An element in place of the old one, or for the end of its content |
+| `@@ xml delete PATH` | Nothing |
+
+- `@@ file PATH` starts the edits of one file, and `@@ file *` those of all. With a single
+  file on the command line, it is not needed.
+- `replace`, `delete`, `before`, `after` and `regex` take a number of matches or `all`, and
+  then `in 40-80` for some lines or `in Reader::open` for a function or type:
+  `@@ replace all in Reader::open`. The languages are
+  [those of ard](https://github.com/aglet-dev/ard#outlines-and-symbols).
+- **All edits are matched against the file as it was.** Their order does not matter, line
+  numbers stay valid, and no edit finds what another one wrote. Two that change the same
+  text are an error.
+- Nothing after `@@ with` deletes the old text, and one empty line leaves an empty line.
+- If a line of the text starts with `@@ ` itself, as in a diff, choose another mark:
+  `aed apply notes.md --mark '%%'`, then `%% replace`, `%% with` and so on.
+- **Quote the word after `<<`**, as in `<<'AED'`. Without the quotes, the shell replaces
+  `$HOME`, `` `date` `` and `\\` before `aed` sees them.
+- A JSON path is `/scripts/test`, with the index for an array. `/` in a key is `~1`, `~` is
+  `~0`, as in [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901). Comments and trailing
+  commas are fine. New values take the layout of the file.
+- An XML path is `/resources/string[@name="title"]`, `item[2]`, or `*` for any element.
+  Without the first `/`, it can start anywhere.
+
+`aed replace 'old' 'new' FILE...` is short for one replacement, with `--count N`, `--all`
+or `-E` for a regular expression. `aed diff` takes the input of `aed apply` and shows the
+result without writing it.
+
+| Option | Meaning |
+| :-- | :-- |
+| `--json` | One JSON object as output |
+| `--root DIR` | The directory that all files have to be in, instead of the current one |
+| `--allow-generated` | Edit lock files and generated files |
+| `--encoding NAME` | Encoding of files that are not UTF-8 or UTF-16, such as `gbk` |
+| `--max-chars N` | Characters of changed lines to print, 2000 by default. Also `AED_MAX_CHARS` |
+
+## When an edit does not fit
+
+```console
+$ aed apply src/limits.rs <<'AED'
+@@ replace
+    pub fn admits(&self, lines: usize) -> bool {
+        lines < self.lines
+@@ with
+...
+@@ replace
+lines
+@@ with
+rows
+AED
+nothing written, exit 3
+edit 1 (input line 1) replace: src/limits.rs: not found; closest: lines 12-13; first difference at line 13 col 16: the file has '=', the input has a space (text)
+edit 2 (input line 6) replace: src/limits.rs: expected 1 match, found 5: lines 4 (Limits), 9 (Limits::new), 12 (Limits::admits), 13 (Limits::admits); add lines around it, look only in a part with 'in NAME' or 'in 40-80', or change all with 'all'
+```
+
+The nearest place is only a hint. `aed` never changes text that is merely similar.
+
+| Code | Meaning |
+| :-- | :-- |
+| 0 | Done, also if there was nothing to change |
+| 1 | Text not found |
+| 2 | Mistake in the input or the arguments, or a protected file |
+| 3 | Another number of matches than expected |
+| 4 | A file changed after it was read |
+| 5 | Writing failed. All files are as before |
+| 6 | Writing failed, and not all files could be put back. The output names each one and its backup |
+
+If there are several problems, the code is that of the most serious one. Nothing was
+written unless the code is 0 or 6.
+
+## Output
+
+Of more than 8 changed lines in one place, the first 4 and the last 2 are printed. The
+whole change is then in a file that the last line names. It is a patch that
+`git apply -R` can undo, for you only, and is removed after 7 days.
+
+With `--json`, success and failure both print one object on standard output. Its layout has
+the number `schema`; within one number, fields are only added. The most useful ones are
+`ok`, `data.files` with `path`, `status`, `outcome`, `added`, `removed` and `diff`,
+`data.edits` with the lines of each match before and after, and `data.problems` with
+`edit`, `input_line`, `path`, `code`, `message` and the nearest place.
+
+## Protected files
+
+| File | Can it be allowed? |
+| :-- | :-- |
+| Anything outside of the current directory, also through a symbolic link | `--root DIR` |
+| Anything in `.git` or `.jj` | No |
+| `.env`, `.env.*`, `*.env`, `.envrc`, also with a `~` at the end, except examples such as `.env.example` | No |
+| Lock files such as `Cargo.lock`, `package-lock.json`, `go.sum` or any `*.lock` | `--allow-generated` |
+| Generated files | `--allow-generated` |
+
+- A file counts as generated if `.gitattributes` marks it as `linguist-generated`, if one of
+  its first five lines says so in the usual way, or if git ignores it and it is in a
+  directory such as `build`, `dist`, `node_modules` or `target`.
+- The paths are checked before the input and any file are read. Files with secrets are
+  never opened, so nothing of them can get into a message or a patch.
+- This keeps an agent from mistakes. It is no wall: an agent that can run `aed` can usually
+  run other programs, too.
+
+## How files are written
+
+1. Every file is locked, read and checked.
+2. The new content goes to a hidden file next to it, with the same permissions, owner,
+   access list and attributes. The old file gets a second name as a backup.
+3. All files are compared with what was read. If one is different, nothing is written.
+4. Each new file takes the place of the old one in a single step.
+5. If a step fails, those before it are taken back.
+
+- No file is ever half written, even if the program is killed. Only when it is killed during
+  step 4 can some files be new and others old. The old ones are then in
+  `.aed-…-NAME.bak`, and the next run names them.
+- Several `aed` can edit one file at the same time. They wait for each other, up to 10
+  seconds.
+- **A file gets replaced, not changed in place.** If it has several names (hard links), only
+  the one you give leads to the new content; `aed` warns about that. A symbolic link stays,
+  and the file it points to is edited.
+- If the owner, the access list or an attribute cannot be kept, nothing is written.
+
+## Limits
+
+- `aed` cannot compute new text, such as numbers that count up. Use a script for that.
+- It does not change line breaks or the encoding of a file. In a file with both kinds of
+  line breaks, new lines take that of the place where they go.
+- UTF-8, and UTF-16 with a byte order mark, are recognized. Other encodings are guessed,
+  which is enough for new text in ASCII. Any other new text needs `--encoding`, since a
+  wrong guess would write garbage. Bytes that are not valid stay as they are.
+- Binary files and files over 100 MB are refused, and `in NAME` works up to 10 MB.
+- On Windows, Git Bash reads `\\` as `\` in a command that another program passes to it as
+  an argument, before `aed` is started. If old text is not found for that reason, put the
+  command in a file and run that.
+- A line in new content that is a valid directive is taken for one. That only happens when
+  you write about `aed` itself: use `--mark`.
+- A change by a program that knows nothing of the lock is noticed up to step 3. One in the
+  moment between that and step 4 is lost.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo test --release --locked --test performance -- --ignored --nocapture --test-threads=1
+```
+
+- `tests/random.rs` compares 10,000 random edits of each kind of file with a model that
+  works another way. `AED_TEST_SEED=2` gives others, `AED_TEST_CASES` more of them.
+- Some tests need `zsh`, `dash`, `setfacl` or `strace`, and are left out with a message
+  where one is missing. With `AED_TEST_NEEDS_ALL=1`, as in CI on Linux, that is an error.
+- `scripts/usage.py` counts how an agent changes files, from the sessions that Claude Code
+  keeps: how often with `aed`, Python or `sed -i`, and how often `aed` worked at the first
+  try. It prints numbers only.
