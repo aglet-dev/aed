@@ -38,7 +38,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     encoding: Option<String>,
 
-    /// Character budget for the changes that are shown [env: AED_MAX_CHARS] [default: 2000]
+    /// Characters of changes to show [env: AED_MAX_CHARS] [default: 2000]
     #[arg(long, global = true, value_name = "N")]
     max_chars: Option<usize>,
 }

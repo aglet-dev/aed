@@ -91,16 +91,15 @@ impl Change {
                 split(self.new_text.as_bytes()),
             ),
         };
+        let runs = self.stored_runs(old.len(), new.len());
         let mut index = 0;
-        while index < self.runs.len() {
+        while index < runs.len() {
             // Runs that are close share their context.
             let mut end = index + 1;
-            while end < self.runs.len()
-                && self.runs[end].old.start - self.runs[end - 1].old.end <= 2 * CONTEXT
-            {
+            while end < runs.len() && runs[end].old.start - runs[end - 1].old.end <= 2 * CONTEXT {
                 end += 1;
             }
-            let group = &self.runs[index..end];
+            let group = &runs[index..end];
             index = end;
             let (first, last) = (&group[0], &group[group.len() - 1]);
             let before = first.old.start.min(CONTEXT);
@@ -143,6 +142,23 @@ impl Change {
             }
         }
         out
+    }
+
+    /// If lines are added after a last line without a line break, that line
+    /// gets one, so it is changed as well. The same goes for removed lines.
+    fn stored_runs(&self, old_count: usize, new_count: usize) -> Vec<Run> {
+        let mut runs = self.runs.clone();
+        if let Some(last) = runs.last_mut()
+            && self.is_open_ended
+            && (last.old.end, last.new.end) == (old_count, new_count)
+            && (last.old.is_empty() || last.new.is_empty())
+            && last.old.start > 0
+            && last.new.start > 0
+        {
+            last.old.start -= 1;
+            last.new.start -= 1;
+        }
+        runs
     }
 }
 

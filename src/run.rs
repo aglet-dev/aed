@@ -9,7 +9,7 @@ use crate::document::{Charset, Document, LineEnding, MAX_BYTES};
 use crate::guard::{Guard, Target, plain};
 use crate::plan::{self, Done, Plan, Source, plural};
 use crate::problem::{Code, Exit, Problem, exit_of};
-use crate::report::{self, Data, EditData, FileData, HitData, Outcome, Status};
+use crate::report::{self, Data, EditData, FileData, HitData, MAX_HITS, Outcome, Status};
 use crate::script::{self, Edit};
 use crate::store::{self, Failure, Locked};
 
@@ -470,7 +470,8 @@ fn describe_edits(sources: &[Source], changes: &[Change], plan: &Plan) -> Vec<Ed
             input_line: (done.line > 0).then_some(done.line),
             op: done.keyword,
             expected: done.expected,
-            hits: done.hits.iter().map(describe).collect(),
+            hits: done.hits.iter().take(MAX_HITS).map(describe).collect(),
+            total_hits: done.hits.len(),
         })
         .collect()
 }

@@ -18,24 +18,38 @@ exactly once. If any edit does not fit, nothing is written and every problem is 
 
   @@ file PATH         the file of the edits below; '*' is all of them. Not needed for one file
   @@ replace           old text, then '@@ with' and the new text
-  @@ delete            text to delete
+  @@ delete            text to delete. Whole lines go without leaving an empty one
   @@ before, @@ after  text to find, then '@@ insert' and whole lines to put above or below
   @@ block             first lines, '@@ to', last lines, '@@ with', new text: replaces all from
-                       the first to the last, both included. Give whole lines, with indentation
+                       the first lines to the next place where the last ones are, both included.
+                       Give whole lines, with their indentation
   @@ regex             pattern, then '@@ with'. $1 or ${1} is a group. Syntax of the Rust regex
                        crate; ^ and $ match at every line
   @@ lines 42-97       old text of these lines, or its first lines, '@@ to' and last lines;
                        then '@@ with'
   @@ append            lines for the end of the file
-  @@ create            content of a new file
-  @@ section ## Usage  a Markdown section, with the ones below it; the new text starts with
-                       its heading
-  @@ json set /a/b/0   a JSON value. Also 'json text PATH' for a plain string, 'json add PATH'
-                       for the end of an array, 'json delete PATH'. Write / in a key as ~1
-  @@ xcstrings ja Hello, %@   the translation of a key
-  @@ xml text /resources/string[@name="a"]   plain text. Also 'xml set PATH' for the whole
-                       element, 'xml add PATH' for a new last child, 'xml delete PATH'. A PATH
-                       ending in /@name is an attribute; one without the first / is anywhere
+  @@ create            content of a new file, which is named on the command line as well
+  @@ section ## Usage  a Markdown section with those below it, up to the next heading of its
+                       level. The new text follows, with its heading and without empty lines
+                       at the end
+
+For JSON, string catalogs and XML, the value follows on the next lines, and everything else
+in the file stays as it is, comments included:
+
+  @@ json set /scripts/test
+  "vitest run"
+  @@ xcstrings ja Hello, %@
+  こんにちは、%@
+
+  @@ json set PATH     JSON value for a key, new or not. '/a/b/0' is a PATH; / in a key is ~1
+  @@ json text PATH    the same for a plain string, which aed puts in quotes
+  @@ json add PATH     JSON value for the end of an array
+  @@ xml text PATH     plain text of an element; aed escapes & and <. A PATH looks like
+                       /resources/string[@name="title"] or item[2]; with /@name at its end, it
+                       is an attribute. Without the first /, it can start anywhere
+  @@ xml set PATH      a whole element in place of the old one
+  @@ xml add PATH      an element to put at the end of the one at PATH; aed indents it
+  @@ json delete PATH, @@ xml delete PATH
 
 How to write them:
 - Always quote the word: <<'AED'. Then the shell changes nothing: no escaping of $, \ or `.
@@ -46,7 +60,8 @@ How to write them:
   @@ replace all in Reader::open
 - Every edit is matched against the file as it was, so the order does not matter, line
   numbers stay valid, and no edit can change what another one wrote.
-- If a line of your text starts with '@@ ', choose another mark: --mark '%%', '%% replace'.
+- If a line of your text starts with '@@ ', choose another mark for all directives:
+  aed apply notes.md --mark '%%' <<'AED', then '%% replace', '%% with' and so on.
 
 For one short change:  aed replace 'old' 'new' FILE...   with --count N, --all or -E (regex)
 To see the result without writing:  aed diff, with the same input as apply

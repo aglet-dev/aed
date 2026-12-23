@@ -24,6 +24,8 @@ const RUN_TAIL: usize = 2;
 const MAX_LINE: usize = 300;
 /// Files that get a line of their own.
 const MAX_FILES: usize = 100;
+/// Places of an edit that are listed in the JSON output.
+pub const MAX_HITS: usize = 20;
 /// Finding the function of a change takes too long in larger files.
 const MAX_PARSED: usize = 1024 * 1024;
 const KEEP_PATCHES: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -83,7 +85,9 @@ pub struct EditData {
     pub input_line: Option<usize>,
     pub op: &'static str,
     pub expected: Option<usize>,
+    /// The first ones.
     pub hits: Vec<HitData>,
+    pub total_hits: usize,
 }
 
 #[derive(Debug, Default, Serialize)]
