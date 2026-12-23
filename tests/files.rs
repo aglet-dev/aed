@@ -288,6 +288,13 @@ fn a_file_that_must_not_be_written() {
 
 #[test]
 fn many_at_once_lose_nothing() {
+    // What goes wrong here goes wrong only at times.
+    for _ in 0..5 {
+        run_many_at_once();
+    }
+}
+
+fn run_many_at_once() {
     const COUNT: usize = 24;
     let workspace = Workspace::with(&[(A, b"start\n"), ("b.txt", b"start\n")]);
     let outputs: Vec<_> = std::thread::scope(|scope| {
