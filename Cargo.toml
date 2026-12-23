@@ -1,0 +1,38 @@
+[package]
+name = "aed"
+version = "0.1.0"
+edition = "2024"
+description = "Edit files by exact text, all or nothing, for AI agents"
+repository = "https://github.com/aglet-dev/aed"
+publish = false
+
+[workspace]
+# The submodule is a package of its own.
+exclude = ["vendor"]
+
+[dependencies]
+ard = { path = "vendor/ard" }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+encoding_rs = "0.8"
+ignore = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = { version = "2", default-features = false, features = ["text"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+] }
+
+[lints.clippy]
+# A problem ends the command. Its size does not matter.
+result_large_err = "allow"
