@@ -43,16 +43,21 @@ pub struct Locked {
 
 /// Opens a file and locks it. Without `is_locking`, it is only opened.
 pub fn open(path: &Path, is_locking: bool) -> io::Result<Locked> {
-    let start = Instant::now();
-    let deadline = start + MAX_WAIT;
+    let deadline = Instant::now() + MAX_WAIT;
+    // Not counted from the start: the wait for the lock can have been long.
+    let mut unopened_since = None;
     loop {
         let file = match system::open(path) {
-            Err(error) if start.elapsed() < MAX_PASSING && system::is_passing(&error, path) => {
+            Err(error)
+                if unopened_since.get_or_insert_with(Instant::now).elapsed() < MAX_PASSING
+                    && system::is_passing(&error, path) =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
             result => result?,
         };
+        unopened_since = None;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("is not a regular file"));
         }
