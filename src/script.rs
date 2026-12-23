@@ -457,6 +457,11 @@ fn finish(open: Open, mark: &str) -> Result<Op, String> {
                     "'{mark} xcstrings' needs a language and a key, as in '{mark} xcstrings ja Hello'"
                 ));
             };
+            if !is_language(language) {
+                return Err(format!(
+                    "'{language}' is no language code; write '{mark} xcstrings ja KEY', with the language before the key"
+                ));
+            }
             arguments.rest = "";
             Op::Xcstrings {
                 language: language.to_owned(),
@@ -468,6 +473,17 @@ fn finish(open: Open, mark: &str) -> Result<Op, String> {
     };
     arguments.end()?;
     Ok(op)
+}
+
+/// `ja`, `pt-BR`, `zh-Hans` and the like.
+fn is_language(code: &str) -> bool {
+    let mut parts = code.split(['-', '_']);
+    let first = parts.next().unwrap_or_default();
+    matches!(first.len(), 2 | 3)
+        && first.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && parts.all(|part| {
+            matches!(part.len(), 1..=8) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
 }
 
 fn check_action(action: Action, body: &Body, mark: &str, keyword: &str) -> Result<(), String> {

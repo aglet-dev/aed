@@ -35,7 +35,7 @@ fn text_in_a_quoted_heredoc_arrives_unchanged() {
         // From a file, and as another program would pass it.
         workspace.put("script", &script);
         let mut ways = vec![vec!["script"]];
-        // The programs of Git Bash read `\\\\` in an argument as `\\`. So what
+        // The programs of Git Bash read `\\` in an argument as `\`. So what
         // they get is another script.
         if cfg!(unix) {
             ways.push(vec!["-c", &script]);

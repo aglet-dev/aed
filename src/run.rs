@@ -153,12 +153,15 @@ fn carry_out(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>>
     }
     data.added = changes.iter().map(Change::added).sum();
     data.removed = changes.iter().map(Change::removed).sum();
-    data.files = describe_files(&files, &sources, &changes, is_writing);
+    data.files = describe_files(&files, &sources, &changes, encoding, is_writing);
     data.edits = describe_edits(&sources, &changes, &plan);
+    // Before anything is written, so that no mistake here can make a success
+    // look like a failure.
+    let text = finish(request, &files, &sources, &changes, &plan, data);
     if is_writing {
         write_all(&files, &sources, &changes, data)?;
     }
-    Ok(finish(request, &files, &sources, &changes, &plan, data))
+    Ok(text)
 }
 
 fn check_paths(request: &Request) -> Result<Vec<Target>, Vec<Problem>> {
@@ -173,15 +176,27 @@ fn check_paths(request: &Request) -> Result<Vec<Target>, Vec<Problem>> {
     let mut targets: Vec<Target> = Vec::new();
     for path in &request.files {
         match guard.check(path) {
-            // Named twice, perhaps by way of a link.
-            Ok(target) if targets.iter().any(|other| other.real == target.real) => {}
-            Ok(target) => targets.push(target),
+            Ok(target) => match targets.iter_mut().find(|other| other.real == target.real) {
+                // Named twice, perhaps by way of a link.
+                Some(other) => other.other_names.push(target.shown),
+                None => targets.push(target),
+            },
             Err(mut problem) => {
                 if problem.code == Code::OutsideRoot {
                     problem.message += &root_hint(request, &guard);
                 }
                 problems.push(problem);
             }
+        }
+    }
+    for (index, target) in targets.iter().enumerate() {
+        let same = |other: &&Target| store::is_same(&other.real, &target.real);
+        if let Some(other) = targets[..index].iter().find(same) {
+            let message = format!(
+                "is the same file as {}, by another hard link; name only one of them",
+                other.shown
+            );
+            problems.push(Problem::usage(message).in_file(&target.shown));
         }
     }
     if problems.is_empty() {
@@ -288,7 +303,9 @@ fn open(
             links,
             _lock: lock,
         };
-        (opened, Source::new(target.shown.clone(), document))
+        let mut source = Source::new(target.shown.clone(), document);
+        source.other_names.clone_from(&target.other_names);
+        (opened, source)
     };
     let mut lock = match store::open(&target.real, is_writing) {
         Ok(lock) => lock,
@@ -373,6 +390,7 @@ fn describe_files(
     files: &[Opened],
     sources: &[Source],
     changes: &[Change],
+    encoding: Option<Charset>,
     is_writing: bool,
 ) -> Vec<FileData> {
     let all = files.iter().zip(sources).zip(changes);
@@ -400,7 +418,10 @@ fn describe_files(
             },
             added: change.added(),
             removed: change.removed(),
-            encoding: Some(document.map_or("utf-8".to_owned(), Document::encoding_name)),
+            encoding: Some(match document {
+                Some(document) => document.encoding_name(),
+                None => encoding.unwrap_or(Charset::Utf8).name(),
+            }),
             line_ending: match ending {
                 Some((_, false)) => Some("mixed"),
                 Some((LineEnding::Lf, true)) => Some("lf"),
@@ -509,6 +530,11 @@ fn write_all(
     };
     for file in &mut data.files {
         file.outcome = Outcome::Untouched;
+        file.diff = None;
+        file.diff_truncated = false;
+    }
+    if let Some(path) = data.diff_file.take() {
+        let _ = std::fs::remove_file(path);
     }
     let shown = |index: usize| files[index].target.shown.as_str();
     indexes.extend(other_indexes);

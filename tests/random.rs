@@ -2,6 +2,7 @@
 //!
 //! `AED_TEST_SEED` gives other cases, `AED_TEST_CASES` more of them.
 
+use aed::change::Change;
 use aed::document::{Document, Patch};
 use aed::plan::{Source, plan};
 use aed::script::parse;
@@ -59,9 +60,75 @@ fn edit(name: &str, before: &[u8], input: &str) -> Result<Vec<u8>, String> {
     let plan = plan(&sources, &edits).map_err(show)?;
     let document = sources[0].document.as_ref().unwrap();
     let patches: &[Patch] = &plan.patches[0];
-    document
+    let after = document
         .apply(patches)
-        .map_err(|problem| problem.to_string())
+        .map_err(|problem| problem.to_string())?;
+    let change = Change::new(name, Some(document), patches, after.clone());
+    if change.is_changed() {
+        let patch = change.patch(Some(before));
+        let shown = || format!("{input}\n{}", String::from_utf8_lossy(&patch));
+        let undone = undo(&patch, &after).unwrap_or_else(|error| panic!("{error}\n{}", shown()));
+        assert!(undone == before, "the patch leads elsewhere:\n{}", shown());
+    } else {
+        assert!(after == before, "a change is not seen: {input}");
+    }
+    Ok(after)
+}
+
+/// Applies a patch backwards, and is as strict as git.
+fn undo(patch: &[u8], after: &[u8]) -> Result<Vec<u8>, String> {
+    let split = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        let lines = bytes.split_inclusive(|byte| *byte == b'\n');
+        lines.map(<[u8]>::to_vec).collect()
+    };
+    let new = split(after);
+    let mut old: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    let mut lines = split(patch).into_iter().skip(3).peekable();
+    while let Some(header) = lines.next() {
+        let header = String::from_utf8(header).map_err(|_| "no header")?;
+        let numbers: Vec<(usize, usize)> = header
+            .split(' ')
+            .skip(1)
+            .take(2)
+            .map(|range| {
+                let (start, count) = range[1..].split_once(',').unwrap_or((&range[1..], "1"));
+                (start.parse().unwrap(), count.parse().unwrap())
+            })
+            .collect();
+        let [(old_start, mut old_left), (new_start, mut new_left)] = numbers[..] else {
+            return Err(format!("no header: {header}"));
+        };
+        let start = new_start - usize::from(new_left > 0);
+        old.extend_from_slice(&new[at..start]);
+        at = start;
+        if old.len() != old_start - usize::from(old_left > 0) {
+            return Err(format!("{header} is at the wrong place"));
+        }
+        while old_left > 0 || new_left > 0 {
+            let mut line = lines.next().ok_or("too short")?;
+            let mark = line.remove(0);
+            if lines.next_if(|next| next.starts_with(b"\\")).is_some() {
+                line.pop();
+                if (mark != b'+' && old_left != 1) || (mark != b'-' && new_left != 1) {
+                    return Err("a line without a line break is not the last".to_owned());
+                }
+            }
+            if mark != b'+' {
+                old_left = old_left.checked_sub(1).ok_or("too many old lines")?;
+                old.push(line.clone());
+            }
+            if mark != b'-' {
+                new_left = new_left.checked_sub(1).ok_or("too many new lines")?;
+                if new.get(at) != Some(&line) {
+                    return Err(format!("line {} is not as in the patch", at + 1));
+                }
+                at += 1;
+            }
+        }
+    }
+    old.extend_from_slice(&new[at..]);
+    Ok(old.concat())
 }
 
 /// A line that is unlike all others, so that it can be found.

@@ -42,6 +42,7 @@ fn files_with_secrets_are_refused() {
         ".env.local",
         "config/prod.env",
         ".envrc",
+        ".env~",
         "Upper/.ENV",
     ];
     for name in names {

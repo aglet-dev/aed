@@ -56,11 +56,16 @@ pub fn ranges(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
     let deadline = Some(Instant::now() + MAX_TIME);
     let ops = capture_diff_slices_deadline(Algorithm::Myers, old, new, deadline);
     let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    // The positions in `ops` can be wrong for the side of an operation that is
+    // empty, but the lengths are right.
+    let (mut old_at, mut new_at) = (0, 0);
     for op in ops {
+        let old = old_at..old_at + op.old_range().len();
+        let new = new_at..new_at + op.new_range().len();
+        (old_at, new_at) = (old.end, new.end);
         if matches!(op, DiffOp::Equal { .. }) {
             continue;
         }
-        let (old, new) = (op.old_range(), op.new_range());
         match out.last_mut() {
             Some(last) if last.0.end == old.start && last.1.end == new.start => {
                 last.0.end = old.end;

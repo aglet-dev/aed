@@ -755,3 +755,167 @@ fn replace_on_the_command_line() {
     assert_eq!(workspace.text(A), "1\n");
     assert_eq!(run(&["replace", "", "x", A]), 2);
 }
+
+/// The cases that a review of the first version has found.
+#[test]
+fn an_empty_line_at_the_end_of_a_file_without_a_line_break() {
+    check(A, "a\nb", "@@ append\nc\n\n", "a\nb\nc\n");
+    check(A, "a\nb", "@@ append\n\n", "a\nb\n");
+    check(A, "a\nb", "@@ replace\nb\n@@ with\nx\n\n", "a\nx\n");
+    check(A, "a\n\nb", "@@ delete\nb\n", "a\n");
+    let workspace = Workspace::with(&[(A, b"a\nb")]);
+    let output = workspace.run(&["apply", A, "--json"], "@@ append\nc\n\n");
+    assert_eq!(output.exit, 0, "{}", output.text());
+    assert_eq!(output.json()["data"]["added"], 1);
+}
+
+#[test]
+fn a_pattern_takes_no_more_than_it_matches() {
+    check(A, "foo\n\nbar\n", "@@ regex\n^foo\\n\n@@ with\n", "\nbar\n");
+    check(
+        A,
+        "def a():  \n    x\n    \ndef b():\n",
+        "@@ regex all\n[ \\t]+$\n@@ with\n",
+        "def a():\n    x\n\ndef b():\n",
+    );
+    check(A, "a\nx1\nb\n", "@@ regex\nx\\d\n@@ with\n", "a\nb\n");
+    // It sees nothing below the lines that it is for.
+    check(
+        A,
+        "a: 1\n\nb: 1\n\n\nc: 1\n",
+        "@@ regex all in 1-3\n: 1\\s*\\n\n@@ with\n: 2\n\n",
+        "a: 2\nb: 2\n\n\nc: 1\n",
+    );
+    check(
+        A,
+        "x foo\n\n\ny\n",
+        "@@ regex in 1\nfoo\\s*\n@@ with\nbar\n",
+        "x bar\n\ny\n",
+    );
+}
+
+#[test]
+fn json_comments_stay_when_nothing_else_does() {
+    check(
+        "a.jsonc",
+        "{\n  \"a\": {\n    // keep me\n  },\n  \"l\": [\n    // todo\n  ]\n}\n",
+        "@@ json set /a/x\n1\n@@ json add /l\n2\n",
+        "{\n  \"a\": {\n    // keep me\n    \"x\": 1\n  },\n  \"l\": [\n    // todo\n    2\n  ]\n}\n",
+    );
+    let both = "{\n  // header\n\n  // about a\n  \"a\": 1, // one\n  \"b\": 2\n  // footer\n}\n";
+    check(
+        "a.jsonc",
+        both,
+        "@@ json delete /a\n@@ json delete /b\n",
+        "{\n  // header\n  // footer\n}\n",
+    );
+    check(
+        "a.jsonc",
+        both,
+        "@@ json delete /a\n",
+        "{\n  // header\n  \"b\": 2\n  // footer\n}\n",
+    );
+    check(
+        "a.jsonc",
+        both,
+        "@@ json delete /a\n@@ json delete /b\n@@ json set /c\n3\n",
+        "{\n  // header\n  \"c\": 3\n  // footer\n}\n",
+    );
+}
+
+#[test]
+fn xml_that_would_be_malformed_is_refused() {
+    let xml = "<r>\n    <s>A</s>\n    <e></e>\n</r>\n";
+    for (input, message) in [
+        ("@@ xml set /r/s\n<s>A & B</s>\n", "written &amp;"),
+        ("@@ xml add /r\n<t a=1/>\n", "name=\"value\""),
+        ("@@ xml add /r\n<t a=\"1\" a=\"2\"/>\n", "'a' twice"),
+        ("@@ xml add /r\n<t a=\"1\"b=\"2\"/>\n", "name=\"value\""),
+        ("@@ xml add /r\n<t>&bogus</t>\n", "written &amp;"),
+        ("@@ xml add /r\ntext\n", "adds an element"),
+        ("@@ xml text /r/@\nv\n", "no name of an attribute"),
+        ("@@ xml text /r/@a b\nv\n", "no name of an attribute"),
+        ("@@ xml delete /r\n", "outermost"),
+        ("@@ xml text /r/s\na\u{1}b\n", "U+0001"),
+        (
+            "@@ xml text /r/@k\n1\n@@ xml text /r/@k\n2\n",
+            "changes the same as edit 1",
+        ),
+        (
+            "@@ xml text /r/e\n1\n@@ xml text /r/e\n2\n",
+            "changes the same as edit 1",
+        ),
+    ] {
+        refuse("a.xml", xml, input, 2, message);
+    }
+    check(
+        "a.xml",
+        xml,
+        "@@ xml set /r/s\n<s a='x \"y\"' b = \"&#xA9;\">A &amp; B &nbsp;</s>\n",
+        "<r>\n    <s a='x \"y\"' b = \"&#xA9;\">A &amp; B &nbsp;</s>\n    <e></e>\n</r>\n",
+    );
+    refuse(
+        "a.xml",
+        "<r>\n<p>t<!-- c --></p>\n</r>\n",
+        "@@ xml text /r/p\nx\n",
+        2,
+        "would be lost",
+    );
+    // A quote in a comment is none.
+    check(
+        "a.xml",
+        "<!DOCTYPE r [ <!-- don't --> <!ENTITY a \"b>\"> ]>\n<r>x</r>\n",
+        "@@ xml text /r\ny\n",
+        "<!DOCTYPE r [ <!-- don't --> <!ENTITY a \"b>\"> ]>\n<r>y</r>\n",
+    );
+}
+
+#[test]
+fn xml_text_of_several_lines_keeps_its_spaces() {
+    check(
+        "a.xml",
+        "<r>\n    <a/>\n</r>\n",
+        "@@ xml add /r\n<b>line 1\nline 2</b>\n@@ xml add /r\n<c>\n  <d\n    e=\"x\n y\"/>\n</c>\n",
+        "<r>\n    <a/>\n    <b>line 1\nline 2</b>\n    <c>\n      <d\n        e=\"x\n y\"/>\n    </c>\n</r>\n",
+    );
+    check(
+        "a.xml",
+        "<r>\n    <b>x</b>\n</r>\n",
+        "@@ xml set /r/b\n<b>\n  <i>1\n2</i>\n</b>\n",
+        "<r>\n    <b>\n      <i>1\n2</i>\n    </b>\n</r>\n",
+    );
+}
+
+#[test]
+fn a_new_file_is_created_once() {
+    let workspace = Workspace::new();
+    let output = workspace.apply(&[A], "@@ create\na\n@@ create\nb\n");
+    assert_eq!(output.exit, 2, "{}", output.text());
+    assert!(output.error.contains("as edit 1"), "{}", output.error);
+    assert!(workspace.files().is_empty());
+}
+
+#[test]
+fn a_catalogue_needs_a_language() {
+    for input in ["@@ xcstrings Hello, %@\nx\n", "@@ xcstrings  Hello\nx\n"] {
+        refuse("L.xcstrings", CATALOG, input, 2, "no language code");
+    }
+}
+
+#[test]
+fn the_next_heading_stays_one() {
+    let markdown = "# A\n\n```\nx\n```\nB\n===\n\nb\n";
+    check(
+        "a.md",
+        markdown,
+        "@@ section # A\n# A\n\ntext\n",
+        "# A\n\ntext\n\nB\n===\n\nb\n",
+    );
+    refuse(
+        "a.md",
+        markdown,
+        "@@ section # A\n# A\n\n```\ntext\n",
+        2,
+        "code block left open",
+    );
+}

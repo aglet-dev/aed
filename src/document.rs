@@ -4,6 +4,7 @@
 //! all others are copied, whatever they are.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io::Cursor;
 use std::ops::Range;
 
@@ -106,6 +107,23 @@ pub struct Document {
     is_open_ended: bool,
     /// Some bytes are not valid in the encoding.
     has_malformed: bool,
+    /// Of the line that was looked at last, since edits come in order.
+    places: RefCell<Option<Places>>,
+}
+
+/// Where the characters of a line are stored.
+#[derive(Debug)]
+struct Places {
+    /// Index of the line.
+    line: usize,
+    /// Where its content ends in `bytes`.
+    end: usize,
+    /// Bytes in the text and in the file before each character. `None` if both
+    /// are the same.
+    offsets: Option<Vec<(usize, usize)>>,
+    /// Bytes that could be read in more than one way, so that every place has to
+    /// be checked.
+    is_doubtful: bool,
 }
 
 impl Document {
@@ -153,6 +171,7 @@ impl Document {
             stored: None,
             is_open_ended: false,
             has_malformed: false,
+            places: RefCell::new(None),
         };
         document.decode(bom);
         if !document.text.is_empty() && !document.text.ends_with('\n') {
@@ -181,6 +200,7 @@ impl Document {
             stored: None,
             is_open_ended: false,
             has_malformed: false,
+            places: RefCell::new(None),
         }
     }
 
@@ -463,28 +483,58 @@ impl Document {
         if offset == 0 {
             return Some(start);
         }
-        let (end, _) = self.line_end(start);
-        if self.text.as_bytes()[at] == b'\n' {
-            return Some(end);
+        let mut places = self.places.borrow_mut();
+        if places.as_ref().is_none_or(|places| places.line != line) {
+            *places = Some(self.places_of(line, start));
         }
+        let places = places.as_ref()?;
+        if self.text.as_bytes()[at] == b'\n' {
+            return Some(places.end);
+        }
+        let Some(offsets) = &places.offsets else {
+            return Some(start + offset);
+        };
+        let index = offsets.binary_search_by_key(&offset, |(text, _)| *text);
+        let (_, bytes) = offsets[index.ok()?];
+        let content = &self.bytes[start..places.end];
+        let line = self.lines[line]..self.line_stop(at);
+        let is_right = !places.is_doubtful
+            || (self.decode_line(&content[..bytes]) == self.text[line.start..at]
+                && self.decode_line(&content[bytes..]) == self.text[at..line.end]);
+        is_right.then_some(start + bytes)
+    }
+
+    fn places_of(&self, line: usize, start: usize) -> Places {
+        let (end, _) = self.line_end(start);
         let content = &self.bytes[start..end];
         if self.charset == Charset::Utf8 && std::str::from_utf8(content).is_ok() {
-            return Some(start + offset);
+            return Places {
+                line,
+                end,
+                offsets: None,
+                is_doubtful: false,
+            };
         }
+        let mut offsets = Vec::new();
         let (mut text, mut bytes) = (0, 0);
+        let mut has_malformed = false;
         for (c, length) in self.characters(content) {
-            if text >= offset {
-                break;
-            }
+            offsets.push((text, bytes));
+            has_malformed |= c == char::REPLACEMENT_CHARACTER;
             text += c.len_utf8();
             bytes += length;
         }
-        // Damaged text can be read in more than one way.
-        let line = self.lines[line]..self.line_stop(at);
-        let is_right = text == offset
-            && self.decode_line(&content[..bytes]) == self.text[line.start..at]
-            && self.decode_line(&content[bytes..]) == self.text[at..line.end];
-        is_right.then_some(start + bytes)
+        offsets.push((text, bytes));
+        // In these, a byte can change the meaning of all that follow it.
+        let is_stateful = matches!(self.charset, Charset::Legacy(encoding)
+            if encoding == encoding_rs::ISO_2022_JP || encoding == encoding_rs::REPLACEMENT);
+        let is_legacy = matches!(self.charset, Charset::Legacy(_));
+        Places {
+            line,
+            end,
+            offsets: Some(offsets),
+            is_doubtful: is_stateful || (is_legacy && has_malformed),
+        }
     }
 
     /// The new content of the file. The patches are in order and do not

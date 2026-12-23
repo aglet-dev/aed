@@ -102,7 +102,7 @@ one are its text.
 | `@@ delete` | Text to delete. Whole lines go without leaving an empty one |
 | `@@ before`, `@@ after` | Text to find, `@@ insert`, whole lines to put above or below it |
 | `@@ block` | First lines, `@@ to`, last lines, `@@ with`, new text |
-| `@@ regex` | [Pattern](https://docs.rs/regex/latest/regex/#syntax), `@@ with`, new text with `$1` or `${name}` for groups |
+| `@@ regex` | [Pattern](https://docs.rs/regex/latest/regex/#syntax), `@@ with`, new text with `$1` or `${1}` for a group. `${name}` is plain text |
 | `@@ lines 42-97` | Old text of these lines, `@@ with`, new text. The first lines, `@@ to` and the last ones are enough |
 | `@@ append` | Lines for the end of the file |
 | `@@ create` | Content of a new file |
@@ -200,7 +200,7 @@ the number `schema`; within one number, fields are only added. The most useful o
 | :-- | :-- |
 | Anything outside of the current directory, also through a symbolic link | `--root DIR` |
 | Anything in `.git` or `.jj` | No |
-| `.env`, `.env.*`, `*.env`, `.envrc`, except examples such as `.env.example` | No |
+| `.env`, `.env.*`, `*.env`, `.envrc`, also with a `~` at the end, except examples such as `.env.example` | No |
 | Lock files such as `Cargo.lock`, `package-lock.json`, `go.sum` or any `*.lock` | `--allow-generated` |
 | Generated files | `--allow-generated` |
 

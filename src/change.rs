@@ -21,13 +21,13 @@ pub struct Run {
 pub struct Change {
     pub shown: String,
     pub is_new: bool,
-    /// As text, both with a line break at the end.
+    /// As text, both with a line break at the end, also if the file has none.
     pub old_text: String,
     pub new_text: String,
     pub new_bytes: Vec<u8>,
     pub runs: Vec<Run>,
-    /// The last line has no line break.
-    is_open_ended: bool,
+    /// The last line has no line break, before and after.
+    is_open_ended: [bool; 2],
     is_utf8: bool,
 }
 
@@ -39,15 +39,36 @@ impl Change {
         bytes: Vec<u8>,
     ) -> Self {
         let old_text = document.map_or("", Document::text);
-        let new_text = spliced(old_text, patches);
+        let mut new_text = spliced(old_text, patches);
+        let mut runs = runs(old_text, &new_text, patches);
+        let was_open_ended = document.is_some_and(Document::is_open_ended);
+        // The line break that was added for the time of editing is gone, so an
+        // empty line at the end now only ends the line before it.
+        let is_closed_now = new_text == "\n" || new_text.ends_with("\n\n");
+        if was_open_ended && is_closed_now {
+            new_text.pop();
+            let count = line_count(&new_text);
+            runs = without_last(runs, count);
+            // Only the last line break is new.
+            if runs.is_empty() && count > 0 {
+                let old_count = line_count(old_text);
+                runs.push(Run {
+                    old: old_count - 1..old_count,
+                    new: count - 1..count,
+                });
+            }
+        }
         Self {
             shown: shown.to_owned(),
             is_new: document.is_none(),
-            runs: runs(old_text, &new_text, patches),
+            runs,
             old_text: old_text.to_owned(),
-            new_text,
             new_bytes: bytes,
-            is_open_ended: document.is_some_and(Document::is_open_ended),
+            is_open_ended: [
+                was_open_ended,
+                was_open_ended && !is_closed_now && !new_text.is_empty(),
+            ],
+            new_text,
             is_utf8: document.is_none_or(|document| document.charset == Charset::Utf8),
         }
     }
@@ -86,12 +107,16 @@ impl Change {
         // UTF-16 has no lines that a program for patches could read.
         let (old, new) = match old_bytes.filter(|_| self.is_utf8) {
             Some(old) => (split(old), split(&self.new_bytes)),
-            None => (
-                split(self.old_text.as_bytes()),
-                split(self.new_text.as_bytes()),
-            ),
+            None => {
+                let [was_open, is_open] = self.is_open_ended;
+                let length = |text: &str, is_open: bool| text.len() - usize::from(is_open);
+                (
+                    split(&self.old_text.as_bytes()[..length(&self.old_text, was_open)]),
+                    split(&self.new_text.as_bytes()[..length(&self.new_text, is_open)]),
+                )
+            }
         };
-        let runs = self.stored_runs(old.len(), new.len());
+        let runs = self.stored_runs(&old, &new);
         let mut index = 0;
         while index < runs.len() {
             // Runs that are close share their context.
@@ -114,52 +139,86 @@ impl Change {
             };
             let header = format!("@@ -{} +{} @@\n", range(&old_range), range(&new_range));
             out.extend(header.bytes());
-            let mut push = |mark: u8, line: &[u8], is_last: bool| {
+            let mut push = |mark: u8, line: &[u8]| {
                 out.push(mark);
                 out.extend(line);
                 if !line.ends_with(b"\n") {
-                    out.push(b'\n');
-                }
-                if is_last && self.is_open_ended {
-                    out.extend(b"\\ No newline at end of file\n");
+                    out.extend(b"\n\\ No newline at end of file\n");
                 }
             };
             let mut at = old_range.start;
             for run in group {
-                for line in at..run.old.start {
-                    push(b' ', old[line], line + 1 == old.len());
+                for line in &old[at..run.old.start] {
+                    push(b' ', line);
                 }
-                for line in run.old.clone() {
-                    push(b'-', old[line], line + 1 == old.len());
+                for line in &old[run.old.clone()] {
+                    push(b'-', line);
                 }
-                for line in run.new.clone() {
-                    push(b'+', new[line], line + 1 == new.len());
+                for line in &new[run.new.clone()] {
+                    push(b'+', line);
                 }
                 at = run.old.end;
             }
-            for line in at..old_range.end {
-                push(b' ', old[line], line + 1 == old.len());
+            for line in &old[at..old_range.end] {
+                push(b' ', line);
             }
         }
         out
     }
 
-    /// If lines are added after a last line without a line break, that line
-    /// gets one, so it is changed as well. The same goes for removed lines.
-    fn stored_runs(&self, old_count: usize, new_count: usize) -> Vec<Run> {
-        let mut runs = self.runs.clone();
-        if let Some(last) = runs.last_mut()
-            && self.is_open_ended
-            && (last.old.end, last.new.end) == (old_count, new_count)
-            && (last.old.is_empty() || last.new.is_empty())
-            && last.old.start > 0
-            && last.new.start > 0
-        {
-            last.old.start -= 1;
-            last.new.start -= 1;
+    /// The runs of stored lines. Lines with the same text can be stored in two
+    /// ways: with another line break or none, or after a byte order mark.
+    fn stored_runs(&self, old: &[&[u8]], new: &[&[u8]]) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        let mut add = |old: Range<usize>, new: Range<usize>| match runs.last_mut() {
+            _ if old.is_empty() && new.is_empty() => {}
+            Some(last) if (last.old.end, last.new.end) == (old.start, new.start) => {
+                (last.old.end, last.new.end) = (old.end, new.end);
+            }
+            _ => runs.push(Run { old, new }),
+        };
+        let (mut old_at, mut new_at) = (0, 0);
+        let end = Run {
+            old: old.len()..old.len(),
+            new: new.len()..new.len(),
+        };
+        for run in self.runs.iter().chain([&end]) {
+            while old_at < run.old.start && new_at < run.new.start {
+                if old[old_at] != new[new_at] {
+                    add(old_at..old_at + 1, new_at..new_at + 1);
+                }
+                old_at += 1;
+                new_at += 1;
+            }
+            add(old_at..run.old.end, new_at..run.new.end);
+            (old_at, new_at) = (run.old.end, run.new.end);
         }
         runs
     }
+}
+
+fn line_count(text: &str) -> usize {
+    text.bytes().filter(|byte| *byte == b'\n').count()
+}
+
+/// The runs after the last new line, which was empty, is gone. The count is that
+/// of the new lines without it.
+fn without_last(mut runs: Vec<Run>, new_count: usize) -> Vec<Run> {
+    match runs.last_mut() {
+        Some(last) if last.new.end > new_count => {
+            if last.new.is_empty() {
+                // It was the same as the line before these.
+                last.old.start -= 1;
+            }
+            last.new = last.new.start.min(new_count)..new_count;
+            if last.old.is_empty() && last.new.is_empty() {
+                runs.pop();
+            }
+        }
+        // The last old line was not empty, so there is always a run.
+        _ => {}
+    }
+    runs
 }
 
 /// `a/src/x.rs`, in quotes if git would write it so.

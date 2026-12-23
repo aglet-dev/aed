@@ -91,6 +91,13 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Whether two paths lead to one file, which has several names.
+pub fn is_same(a: &Path, b: &Path) -> bool {
+    let is_shared = |file: &File| system::link_count(file) > 1;
+    let file = system::open(a).ok().filter(is_shared);
+    file.is_some_and(|file| system::is_same_file(&file, b).unwrap_or(false))
+}
+
 impl Locked {
     pub fn read(&mut self, max: u64) -> io::Result<Vec<u8>> {
         let length = self.file.metadata()?.len();

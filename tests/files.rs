@@ -527,7 +527,7 @@ mod unix {
             // To replace a file is to delete the old one.
             run("chmod", &["+a", "everyone deny delete", A]);
             let output = workspace.apply(&[A], "@@ append\nc\n");
-            assert_eq!(output.exit, 5, "{}", output.text());
+            assert_eq!(output.exit, 2, "{}", output.text());
             assert!(output.text().contains("access list"), "{}", output.text());
             assert_eq!(workspace.files().len(), 1, "nothing is left behind");
             assert_eq!(workspace.text(A), "a\nb\n");
@@ -590,4 +590,59 @@ mod windows {
         assert_eq!(workspace.files().len(), 2);
         assert_eq!(workspace.apply(&[A, "b.txt"], input).exit, 0);
     }
+}
+
+#[test]
+fn a_file_with_several_names_on_the_command_line() {
+    let workspace = Workspace::with(&[(A, b"a\n")]);
+    std::fs::hard_link(workspace.path(A), workspace.path("b.txt")).unwrap();
+    let output = workspace.apply(&[A, "b.txt"], "@@ file *\n@@ append\nb\n");
+    assert_eq!(output.exit, 2, "{}", output.text());
+    let message = "b.txt: is the same file as a.txt";
+    assert!(output.error.contains(message), "{}", output.error);
+    let both = ["./a.txt", A];
+    let absolute = workspace.path(A).display().to_string();
+    let input = format!("@@ file {absolute}\n@@ append\nb\n");
+    let output = workspace.apply(&[both[0], &absolute], input);
+    assert_eq!(output.exit, 0, "{}", output.text());
+    assert_eq!(workspace.text(A), "a\nb\n");
+}
+
+/// A change in every one of many places on one line, where the text and the
+/// file count differently.
+#[test]
+fn many_places_on_a_long_line() {
+    let line = "const a=1;漢字 ".repeat(20_000);
+    let utf16 =
+        |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let new = line.replace("a=1", "b=2");
+    let gbk = |text: &str| encoding_rs::GBK.encode(text).0.into_owned();
+    let cases = [
+        (
+            [line.as_bytes(), b"\r\n"].concat(),
+            [new.as_bytes(), b"\r\n"].concat(),
+        ),
+        (
+            [line.as_bytes(), b"\xFF\n"].concat(),
+            [new.as_bytes(), b"\xFF\n"].concat(),
+        ),
+        (
+            [b"\xFF\xFE".to_vec(), utf16(&line)].concat(),
+            [b"\xFF\xFE".to_vec(), utf16(&new)].concat(),
+        ),
+        (gbk(&line), gbk(&new)),
+    ];
+    let start = std::time::Instant::now();
+    for (before, after) in cases {
+        let workspace = Workspace::with(&[(A, &before)]);
+        let mut args = vec!["replace", "a=1", "b=2", A, "--all"];
+        if before == gbk(&line) {
+            args.extend(["--encoding", "gbk"]);
+        }
+        let output = workspace.run(&args, "");
+        assert_eq!(output.exit, 0, "{}", output.text());
+        assert!(workspace.get(A) == after);
+    }
+    // It took minutes before.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }

@@ -338,6 +338,8 @@ fn git_can_undo_with_the_patch() {
         .unwrap();
     let mut command = std::process::Command::new("git");
     command
+        // On Windows, git may be set up to change line breaks.
+        .args(["-c", "core.autocrlf=false"])
         .args(["apply", "-R", "--whitespace=nowarn", path])
         .current_dir(workspace.root());
     let result = common::run(&mut command, b"");

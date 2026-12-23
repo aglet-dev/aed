@@ -35,6 +35,8 @@ const MAX_QUOTED: usize = 200;
 #[derive(Debug)]
 pub struct Source {
     pub shown: String,
+    /// Other paths of it on the command line.
+    pub other_names: Vec<String>,
     /// `None` if there is no such file yet.
     pub document: Option<Document>,
     parsed: OnceCell<Option<Parsed>>,
@@ -45,6 +47,7 @@ impl Source {
     pub fn new(shown: String, document: Option<Document>) -> Self {
         Self {
             shown,
+            other_names: Vec::new(),
             document,
             parsed: OnceCell::new(),
             xml: OnceCell::new(),
@@ -123,6 +126,8 @@ struct Planner<'a> {
     json: HashMap<usize, JsonFile>,
     /// Elements to add, by file and element.
     xml: BTreeMap<(usize, usize), Vec<(usize, Body)>>,
+    /// Things that an edit gives a value to, by file.
+    claimed: HashMap<(usize, String), usize>,
     warnings: Vec<String>,
 }
 
@@ -139,6 +144,7 @@ pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
         done: Vec::new(),
         json: HashMap::new(),
         xml: BTreeMap::new(),
+        claimed: HashMap::new(),
         warnings: Vec::new(),
     };
     let mut problems = Vec::new();
@@ -210,8 +216,10 @@ fn select(sources: &[Source], target: &Target) -> Result<Vec<usize>, Problem> {
             "which file is it for? With several files, put '@@ file PATH' or '@@ file *' before it",
         )),
         Target::Path(path) => {
-            let is_meant =
-                |source: &Source| is_same_path(Path::new(&source.shown), Path::new(path));
+            let is_meant = |source: &Source| {
+                let mut names = source.other_names.iter().chain([&source.shown]);
+                names.any(|name| is_same_path(Path::new(name), Path::new(path)))
+            };
             match sources.iter().position(is_meant) {
                 Some(index) => Ok(vec![index]),
                 None => Err(Problem::new(
@@ -333,6 +341,18 @@ impl<'a> Planner<'a> {
         done.hits.push(hit);
     }
 
+    /// Fails if an earlier edit has given a value to the same thing. If that is
+    /// empty or new, it has no text that would overlap.
+    fn claim(&mut self, source: usize, what: &str, edit: usize) -> Result<(), Failed> {
+        let first = self.claimed.entry((source, what.to_owned()));
+        let first = *first.or_insert(edit);
+        if first == edit {
+            return Ok(());
+        }
+        let message = format!("changes the same as edit {first}: join the two");
+        self.fail(source, Problem::new(Code::Overlap, message))
+    }
+
     fn edit(&mut self, edit: &Edit, selected: &[usize]) -> Result<(), Failed> {
         let index = edit.index;
         match &edit.op {
@@ -414,6 +434,7 @@ impl<'a> Planner<'a> {
                 Problem::usage("exists already, and '@@ create' is only for new files"),
             );
         }
+        self.claim(source, "create", edit)?;
         let new = match new.as_slice() {
             [] => String::new(),
             new => new.join("\n") + "\n",
@@ -442,7 +463,8 @@ impl<'a> Planner<'a> {
             Some(range) => Ok(range),
             None => {
                 let count = plural(document.line_count(), "line");
-                let message = format!("has {count}, so there are no {}", describe(scope));
+                let verb = if start == end { "is" } else { "are" };
+                let message = format!("has {count}, so there {verb} no {}", describe(scope));
                 self.fail(source, Problem::usage(message))
             }
         }
@@ -606,12 +628,21 @@ impl<'a> Planner<'a> {
                         edit,
                     }
                 }
-                (_, Some(filled)) if !new.is_empty() => Patch {
-                    start: range.start,
-                    end: range.end,
-                    new: filled,
-                    edit,
-                },
+                // Without new text, whole lines go. But a pattern can have the
+                // line break in it already, and spaces that are taken away, as
+                // from the ends of all lines, leave an empty line.
+                (_, Some(filled))
+                    if !new.is_empty()
+                        || document.text()[range.clone()].ends_with('\n')
+                        || document.text()[range.clone()].trim().is_empty() =>
+                {
+                    Patch {
+                        start: range.start,
+                        end: range.end,
+                        new: filled,
+                        edit,
+                    }
+                }
                 _ => put(document, &range, new, edit),
             };
             self.add(found.source, range, patch);
@@ -663,8 +694,10 @@ impl<'a> Planner<'a> {
         };
         let within = self.within(source, search.scope.as_ref())?;
         let text = self.sources[source].text();
-        // The line break of the last line belongs to it.
+        // The line break of the last line belongs to it. What follows is not
+        // seen, so that a match ends there.
         let limit = (within.end + 1).min(text.len());
+        let text = &text[..limit];
         let template = join(new);
         let mut matches = Vec::new();
         let mut at = within.start;
@@ -672,9 +705,6 @@ impl<'a> Planner<'a> {
             && let Some(captures) = regex.captures_at(text, at)
         {
             let whole = captures.get(0).expect("group 0 is the match");
-            if whole.end() > limit {
-                break;
-            }
             if whole.is_empty() {
                 let message = "the pattern can match nothing at all, which would be everywhere";
                 return self.fail(source, Problem::usage(message));
@@ -1079,7 +1109,7 @@ impl<'a> Planner<'a> {
         // The empty lines below the section stay, so those given are too many.
         let is_empty = |line: &&String| line.trim().is_empty();
         let after = new.iter().rev().take_while(is_empty).count();
-        let new = new[..new.len() - after].to_vec();
+        let mut new = new[..new.len() - after].to_vec();
         if new.is_empty() {
             let patch = Patch {
                 start: range.start,
@@ -1096,6 +1126,25 @@ impl<'a> Planner<'a> {
                 "the new text has to start with its heading, as in '{marks} {title}'; the title can be another"
             );
             return self.fail(source, Problem::usage(message));
+        }
+        // The next heading has to stay one. An underlined one would take in a
+        // paragraph right above it.
+        if end < text.len() {
+            let is_kept = |new: &Body| {
+                let start = join(new).len() + end - range.end;
+                let after = format!("{}{}", join(new), &text[range.end..]);
+                markdown::headings(&after)
+                    .iter()
+                    .any(|heading| heading.start == start)
+            };
+            if !is_kept(&new) {
+                new.push(String::new());
+            }
+            if !is_kept(&new) {
+                let message =
+                    "the new text would take in the next heading; is a code block left open?";
+                return self.fail(source, Problem::usage(message));
+            }
         }
         self.add(source, range.clone(), put(document, &range, &new, edit));
         Ok(())
@@ -1445,6 +1494,18 @@ impl<'a> Planner<'a> {
         };
         let element = &file.elements[index];
         let joined = join(body);
+        if matches!(action, Action::Set | Action::Text) {
+            let name = parsed_path.attribute.as_deref().unwrap_or_default();
+            self.claim(source, &format!("{index}@{name}"), edit)?;
+        }
+        if action == Action::Text
+            && let Some(c) = joined
+                .chars()
+                .find(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        {
+            let message = format!("XML cannot hold the character U+{:04X}", u32::from(c));
+            return one(Problem::usage(message));
+        }
         if let Some(name) = &parsed_path.attribute {
             let attribute = xml::attribute(text, element, name);
             let (range, new) = match (action, attribute) {
@@ -1491,6 +1552,13 @@ impl<'a> Planner<'a> {
                     );
                     return self.fail(source, Problem::usage(message));
                 }
+                let old = &text[element.inner_or_empty()];
+                if old.contains("<!--") || old.contains("<?") {
+                    let message = format!(
+                        "'{path}' has a comment or an instruction in it, which would be lost; replace all of it with 'xml set'"
+                    );
+                    return self.fail(source, Problem::usage(message));
+                }
                 self.warn_of_apostrophes(source, &joined, edit);
                 let escaped = xml::escape_text(&joined);
                 if element.is_closed() {
@@ -1513,7 +1581,7 @@ impl<'a> Planner<'a> {
             }
             Action::Set => {
                 let trimmed = joined.trim();
-                let new = match xml::parse(trimmed) {
+                let new = match xml::parse_new(trimmed) {
                     Ok(new) => new,
                     Err(message) => {
                         let message = format!("the new text is no well-formed XML: {message}");
@@ -1531,17 +1599,21 @@ impl<'a> Planner<'a> {
                     );
                     return one(Problem::usage(message));
                 }
-                let lines: Body = trimmed.split('\n').map(str::to_owned).collect();
                 let indent = xml::indentation(text, element.open.start);
                 let range = element.range();
                 Patch {
                     start: range.start,
                     end: range.end,
-                    new: indent_rest(&lines, indent),
+                    new: xml::indent_rest(trimmed, indent),
                     edit,
                 }
             }
             Action::Delete => {
+                if element.is_outermost() {
+                    let message =
+                        format!("'{path}' is the outermost element, and a file has to have one");
+                    return self.fail(source, Problem::usage(message));
+                }
                 let range = xml::removal(text, element.range());
                 Patch {
                     start: range.start,
@@ -1551,8 +1623,14 @@ impl<'a> Planner<'a> {
                 }
             }
             Action::Add => {
-                if let Err(message) = xml::parse(&joined) {
-                    let message = format!("the new text is no well-formed XML: {message}");
+                let message = match xml::parse_new(&joined) {
+                    Ok(new) if new.elements.len() > 1 || joined.contains("<!--") => None,
+                    Ok(_) => {
+                        Some("'xml add' adds an element; for text alone, use 'xml text'".to_owned())
+                    }
+                    Err(message) => Some(format!("the new text is no well-formed XML: {message}")),
+                };
+                if let Some(message) = message {
                     return one(Problem::usage(message));
                 }
                 self.warn_of_apostrophes(source, &joined, edit);
@@ -1669,20 +1747,6 @@ impl<'a> Planner<'a> {
         }
         problems
     }
-}
-
-fn indent_rest(lines: &[String], indent: &str) -> String {
-    let is_kept = lines.iter().any(|line| line.contains("<![CDATA["));
-    let last = lines.last().map_or("", String::as_str);
-    let given = xml::indentation(last, 0);
-    let lines = lines.iter().enumerate().map(|(index, line)| {
-        if index == 0 || is_kept || line.trim().is_empty() {
-            line.clone()
-        } else {
-            format!("{indent}{}", line.strip_prefix(given).unwrap_or(line))
-        }
-    });
-    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn container_at(root: &json::Node, start: usize) -> Option<&json::Node> {

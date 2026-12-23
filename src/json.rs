@@ -550,6 +550,26 @@ fn after_comment(text: &str, at: usize) -> usize {
     }
 }
 
+/// Where a part starts that begins at `start` at the earliest, and has its key
+/// or value at `at`. A comment directly above belongs to it, but not one that an
+/// empty line divides from it.
+fn own_start(text: &str, start: usize, at: usize) -> usize {
+    let before = &text[start..at];
+    let mut end = before.len();
+    while let Some(line) = before[..end].rfind('\n') {
+        let above = &before[..line];
+        let is_empty = match above.rfind('\n') {
+            Some(last) => above[last..].trim().is_empty(),
+            None => false,
+        };
+        if is_empty && !above.trim().is_empty() {
+            return start + above.trim_end().len();
+        }
+        end = line;
+    }
+    start
+}
+
 /// Where the comma after a value is.
 fn comma_after(text: &str, end: usize) -> Option<usize> {
     let mut parser = Parser {
@@ -593,6 +613,32 @@ pub fn write(text: &str, style: &Style, node: &Node, pending: Pending) -> Vec<Pi
             .iter()
             .map(|added| write_added(added, &indent, &style.colon))
             .collect();
+        // Comments that belong to nothing that is removed stay.
+        let (from, to) = match (parts.first(), parts.last()) {
+            (Some(first), Some(last)) => {
+                let end = comma_after(text, last.end).map_or(last.end, |comma| comma + 1);
+                let from = own_start(text, after_comment(text, open), first.start);
+                (from, after_comment(text, end))
+            }
+            _ => (close, close),
+        };
+        let (above, below) = (text[open..from].trim_end(), text[to..close].trim_end());
+        if !above.is_empty() || !below.is_empty() {
+            let start = open + above.len();
+            let end = if below.is_empty() { close } else { to };
+            let mut new = String::new();
+            if !added.is_empty() {
+                new = format!("\n{indent}{}", added.join(&format!(",\n{indent}")));
+            }
+            if below.is_empty() {
+                new += &format!("\n{outer}");
+            }
+            return vec![Piece {
+                range: start..end,
+                new,
+                edits: all_edits(),
+            }];
+        }
         let new = if added.is_empty() {
             String::new()
         } else if on_lines {
@@ -626,8 +672,9 @@ pub fn write(text: &str, style: &Style, node: &Node, pending: Pending) -> Vec<Pi
     removed.sort_unstable();
     for run in removed.chunk_by(|a, b| a.0 + 1 == b.0) {
         let (first, last) = (run[0].0, run[run.len() - 1].0);
+        let start = own_start(text, head(first), parts[first].start);
         pieces.push(Piece {
-            range: head(first)..tail(last),
+            range: start..tail(last),
             new: String::new(),
             edits: run.iter().map(|(_, edit)| *edit).collect(),
         });

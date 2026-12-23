@@ -71,6 +71,8 @@ pub struct Target {
     pub real: PathBuf,
     /// The path goes through a symbolic link.
     pub is_linked: bool,
+    /// Other paths of the same file that were given.
+    pub other_names: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -136,6 +138,7 @@ impl Guard {
             shown: path.to_string_lossy().into_owned(),
             real,
             is_linked,
+            other_names: Vec::new(),
         })
     }
 
@@ -185,6 +188,8 @@ impl Guard {
 /// `.env` and its variants, but not the examples that are meant to be shared.
 fn holds_secrets(name: &str) -> bool {
     const EXAMPLES: [&str; 5] = [".example", ".sample", ".template", ".dist", ".defaults"];
+    // Some editors keep a copy with this ending.
+    let name = name.trim_end_matches('~');
     let is_env = name == ".envrc" || name.ends_with(".env") || name.starts_with(".env.");
     is_env && !EXAMPLES.iter().any(|end| name.ends_with(end))
 }

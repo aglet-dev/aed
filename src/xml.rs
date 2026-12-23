@@ -24,6 +24,20 @@ impl Element {
         self.close.is_empty()
     }
 
+    /// The outermost element of a file.
+    pub fn is_outermost(&self) -> bool {
+        self.parent == 0
+    }
+
+    /// What stands between the tags, if there are two.
+    pub fn inner_or_empty(&self) -> Range<usize> {
+        if self.is_closed() {
+            self.open.end..self.open.end
+        } else {
+            self.inner()
+        }
+    }
+
     pub fn inner(&self) -> Range<usize> {
         self.open.end..self.close.start
     }
@@ -116,12 +130,178 @@ pub fn parse(text: &str) -> Result<Xml, String> {
     }
 }
 
+/// A part of an XML text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Text,
+    Cdata,
+    /// A comment, an instruction or a declaration.
+    Other,
+    Tag,
+}
+
+/// The parts of a text that `parse` has read.
+fn parts(text: &str) -> Vec<(Part, Range<usize>)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let until = |close: &str| rest.find(close).map(|end| end + close.len());
+        let (part, length) = if rest.starts_with("<!--") {
+            (Part::Other, until("-->"))
+        } else if rest.starts_with("<![CDATA[") {
+            (Part::Cdata, until("]]>"))
+        } else if rest.starts_with("<?") {
+            (Part::Other, until("?>"))
+        } else if rest.starts_with("<!") {
+            (Part::Other, tag_end(rest))
+        } else if rest.starts_with('<') {
+            (Part::Tag, tag_end(rest))
+        } else {
+            (Part::Text, rest.find('<'))
+        };
+        let end = at + length.unwrap_or(rest.len());
+        found.push((part, at..end));
+        at = end;
+    }
+    found
+}
+
+/// Reads new text, and is strict about what `parse` lets pass in a file.
+pub fn parse_new(text: &str) -> Result<Xml, String> {
+    let xml = parse(text)?;
+    if let Some((at, c)) = text
+        .char_indices()
+        .find(|(_, c)| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        let place = place(text, at);
+        return Err(format!(
+            "it cannot hold the character U+{:04X} at {place}",
+            u32::from(c)
+        ));
+    }
+    for (part, range) in parts(text) {
+        let content = &text[range.clone()];
+        let result = match part {
+            Part::Text => check_references(content),
+            Part::Tag if !content.starts_with("</") => check_attributes(content),
+            _ => Ok(()),
+        };
+        result.map_err(|message| format!("{message} at {}", place(text, range.start)))?;
+    }
+    Ok(xml)
+}
+
+/// `&` is only fine at the start of `&name;`, `&#10;` or `&#xA;`.
+fn check_references(text: &str) -> Result<(), String> {
+    for (at, _) in text.match_indices('&') {
+        let after = &text[at + 1..];
+        let name = after.split_once(';').map_or("", |(name, _)| name);
+        let is_fine = match name.strip_prefix('#') {
+            Some(number) => match number.strip_prefix('x') {
+                Some(hex) => u32::from_str_radix(hex, 16).is_ok(),
+                None => number.parse::<u32>().is_ok(),
+            },
+            None => is_name(name),
+        };
+        if !is_fine {
+            return Err("there is a bare '&', which is written &amp;, in the text".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Whether it can be the name of an element or attribute.
+fn is_name(name: &str) -> bool {
+    let is_start = |c: char| c.is_alphabetic() || matches!(c, '_' | ':');
+    let is_inner = |c: char| is_start(c) || c.is_numeric() || matches!(c, '-' | '.' | '\u{B7}');
+    name.starts_with(is_start) && name.chars().all(is_inner)
+}
+
+fn check_attributes(tag: &str) -> Result<(), String> {
+    let inner = tag.trim_start_matches('<').trim_end_matches('>');
+    let inner = inner.strip_suffix('/').unwrap_or(inner);
+    let mut rest = inner.trim_start_matches(|c: char| !c.is_whitespace());
+    let name = &inner[..inner.len() - rest.len()];
+    if !is_name(name) {
+        return Err(format!("'{name}' is no name of an element"));
+    }
+    let mut names = Vec::new();
+    while !rest.trim_start().is_empty() {
+        let wrong = || {
+            Err(format!(
+                "an attribute of <{name}> is not written as name=\"value\""
+            ))
+        };
+        let Some((attribute, after)) = rest.split_once('=') else {
+            return wrong();
+        };
+        let after = after.trim_start();
+        let Some(quote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            return wrong();
+        };
+        let Some((value, after)) = after[1..].split_once(quote) else {
+            return wrong();
+        };
+        if !attribute.starts_with(char::is_whitespace) || !is_name(attribute.trim()) {
+            return wrong();
+        }
+        let attribute = attribute.trim();
+        if names.contains(&attribute) {
+            return Err(format!("<{name}> has '{attribute}' twice"));
+        }
+        if value.contains('<') {
+            return Err(format!("'<' in '{attribute}' is written &lt;,"));
+        }
+        check_references(value)?;
+        names.push(attribute);
+        rest = after;
+    }
+    Ok(())
+}
+
+/// For each line, whether the spaces before it mean nothing: they are not part
+/// of a text or a value.
+fn can_be_moved(text: &str) -> Vec<bool> {
+    let mut found = vec![true];
+    for (part, range) in parts(text) {
+        let content = &text[range];
+        let is_text = match part {
+            Part::Text => !content.trim().is_empty(),
+            Part::Cdata => true,
+            Part::Tag | Part::Other => false,
+        };
+        let mut quote = None;
+        for c in content.chars() {
+            match quote {
+                Some(open) if open == c => quote = None,
+                None if part == Part::Tag && matches!(c, '"' | '\'') => quote = Some(c),
+                _ => {}
+            }
+            if c == '\n' {
+                found.push(!is_text && quote.is_none());
+            }
+        }
+    }
+    found
+}
+
 /// Length of the tag at the start. A `>` in quotes, or in the brackets of a
 /// DOCTYPE, does not end it.
 fn tag_end(text: &str) -> Option<usize> {
     let mut quote = None;
     let mut depth = 0_usize;
+    // End of a comment inside of a DOCTYPE.
+    let mut skipped = 0;
+    let is_declaration = text.starts_with("<!");
     for (index, byte) in text.bytes().enumerate() {
+        if index < skipped {
+            continue;
+        }
+        if is_declaration && quote.is_none() && text.as_bytes()[index..].starts_with(b"<!--") {
+            skipped = index + text[index..].find("-->")? + 3;
+            continue;
+        }
         match (quote, byte) {
             (Some(open), byte) if open == byte => quote = None,
             (Some(_), _) => {}
@@ -223,6 +403,9 @@ pub fn read_path(path: &str) -> Result<Path, String> {
     }
     let mut attribute = None;
     if let Some(name) = parts.last().and_then(|last| last.strip_prefix('@')) {
+        if !is_name(name) {
+            return wrong(&format!("'{name}' is no name of an attribute"));
+        }
         attribute = Some(name.to_owned());
         parts.pop();
     }
@@ -374,21 +557,40 @@ fn is_first_on_line(text: &str, at: usize) -> bool {
     line.trim().is_empty()
 }
 
-/// Gives every line the indentation, in place of what all lines share.
+/// Gives every line the indentation, in place of what all lines share. Lines
+/// of a text stay as they are.
 pub fn reindent(body: &[String], indent: &str) -> String {
-    let is_kept = body.iter().any(|line| line.contains("<![CDATA["));
-    let blank = |line: &&String| line.trim().is_empty();
-    let shared = body
-        .iter()
-        .filter(|line| !blank(line))
+    let can_be_moved = can_be_moved(&body.join("\n"));
+    let is_moved = |index: usize| can_be_moved[index] && !body[index].trim().is_empty();
+    let shared = (0..body.len())
+        .filter(|index| is_moved(*index))
+        .map(|index| &body[index])
         .map(|line| line.len() - line.trim_start_matches([' ', '\t']).len())
         .min()
         .unwrap_or_default();
     let lines = body.iter().enumerate().map(|(index, line)| {
-        if (is_kept && index > 0) || blank(&line) {
-            line.clone()
-        } else {
+        if is_moved(index) {
             format!("{indent}{}", &line[shared..])
+        } else {
+            line.clone()
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The same for all lines but the first, so that the last one stands at
+/// `indent`.
+pub fn indent_rest(text: &str, indent: &str) -> String {
+    let can_be_moved = can_be_moved(text);
+    let given = match can_be_moved.last() {
+        Some(true) => indentation(text, text.len()),
+        _ => "",
+    };
+    let lines = text.split('\n').enumerate().map(|(index, line)| {
+        if index == 0 || !can_be_moved[index] || line.trim().is_empty() {
+            line.to_owned()
+        } else {
+            format!("{indent}{}", line.strip_prefix(given).unwrap_or(line))
         }
     });
     lines.collect::<Vec<_>>().join("\n")
