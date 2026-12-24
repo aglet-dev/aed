@@ -568,6 +568,27 @@ pub fn get(text: &str, path: &[String]) -> Result<Option<Value>, Failed> {
 }
 
 pub fn set(text: &str, path: &[String], value: &Value) -> Result<String, Failed> {
+    // An item of `[a, b]`: the list is written anew.
+    if let Some((last, parent)) = path.split_last()
+        && !parent.is_empty()
+        && let Ok((_, Some(entry), depth)) = Yaml::new(text)?.find(parent)
+        && depth + 1 == parent.len()
+        && let mut yaml = Yaml::new(text)?
+        && yaml.value_text(&entry).starts_with('[')
+        && let Value::Array(mut values) = yaml.read(&entry)?
+    {
+        let at = if last == "-" {
+            Some(values.len())
+        } else {
+            last.parse().ok()
+        };
+        match at {
+            Some(at) if at < values.len() => values[at] = value.clone(),
+            Some(at) if at == values.len() => values.push(value.clone()),
+            _ => return Err(format!("{} has only {} items", shown(parent), values.len())),
+        }
+        return set(text, parent, &Value::Array(values));
+    }
     let mut yaml = Yaml::new(text)?;
     let step = yaml.step();
     let (block, entry, depth) = yaml.find(path)?;
@@ -728,6 +749,12 @@ jobs:
                 json!(["main", "a, b"]),
                 "[main, 'release/*']",
                 "[main, \"a, b\"]",
+            ),
+            (
+                "/on/push/branches/-",
+                json!("dev"),
+                "[main, 'release/*']",
+                "[main, release/*, dev]",
             ),
             (
                 "/env/B",

@@ -8,12 +8,14 @@ use serde_json::Value;
 /// All keys have to be there, and of the right kind.
 #[track_caller]
 fn check_envelope(json: &Value, is_ok: bool) {
-    let keys: Vec<&str> = json
+    let mut keys: Vec<&str> = json
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
+    // They come in the order of the output.
+    keys.sort_unstable();
     assert_eq!(
         keys,
         [
@@ -49,12 +51,13 @@ fn check_envelope(json: &Value, is_ok: bool) {
     }
     assert!(data.as_object().unwrap().contains_key("diff_file"));
     for file in data["files"].as_array().unwrap() {
-        let keys: Vec<&str> = file
+        let mut keys: Vec<&str> = file
             .as_object()
             .unwrap()
             .keys()
             .map(String::as_str)
             .collect();
+        keys.sort_unstable();
         assert_eq!(
             keys,
             [
