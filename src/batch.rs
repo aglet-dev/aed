@@ -90,6 +90,30 @@ impl Batch {
         self.edits.len() + self.missing.len()
     }
 
+    /// The line that starts an edit, without the mark.
+    pub fn directive(&self, number: usize) -> Option<String> {
+        let written = &self.old(number)?.written;
+        Some(
+            format!("{} {}", written.keyword, written.argument)
+                .trim_end()
+                .to_owned(),
+        )
+    }
+
+    /// Files that no edit needs, since aed does not do what is said of them.
+    pub fn is_only_refused(&self, path: &str) -> bool {
+        let mut has_refused = false;
+        for edit in &self.edits {
+            if edit.target == Target::Path(path.to_owned()) {
+                if edit.written.keyword != "patch" {
+                    return false;
+                }
+                has_refused = true;
+            }
+        }
+        has_refused
+    }
+
     pub fn keyword(&self, number: usize) -> Option<&str> {
         Some(self.old(number)?.written.keyword.as_str())
     }
@@ -219,14 +243,25 @@ fn part_names(keyword: &str) -> &'static [&'static str] {
 
 /// A correction, with the parts that it leaves out as they were.
 fn merged(old: Option<&Kept>, draft: Draft) -> Result<Kept, String> {
-    let given = draft.written;
+    let mut given = draft.written;
     let Some(old) = old else {
+        if given.keyword.is_empty() {
+            return Err("there is no edit with this number, so give a whole one".to_owned());
+        }
         return Ok(Kept {
             index: 0,
             target: draft.target,
             written: given,
         });
     };
+    if given.keyword.is_empty() {
+        given.keyword.clone_from(&old.written.keyword);
+        let names = part_names(&given.keyword);
+        let mut parts = given.parts.iter();
+        if let Some((other, _)) = parts.find(|(name, _)| !names.contains(&name.as_str())) {
+            return Err(format!("'{}' has no part '{other}'", given.keyword));
+        }
+    }
     let target = match draft.target {
         Target::Only => old.target.clone(),
         target => target,
@@ -266,18 +301,21 @@ fn merged(old: Option<&Kept>, draft: Draft) -> Result<Kept, String> {
             ard::budget::clip_line(line.trim(), 100)
         ));
     }
-    let form = match (has_text, has_argument) {
-        (true, _) => given.form,
-        (false, true) => Form {
-            headers: Vec::new(),
-            ..kept.form.clone()
-        },
-        (false, false) => kept.form.clone(),
+    // A place, and whole lines, are part of what was meant. To forget them
+    // would make the edit somewhere else.
+    let (argument, has_place) = match is_needed {
+        true if has_argument => (given.argument, false),
+        true => (kept.argument.clone(), false),
+        false => with_place(&kept.argument, &given.argument),
     };
-    let argument = if has_argument || (has_text && !is_needed) {
-        given.argument
-    } else {
-        kept.argument.clone()
+    let form = Form {
+        is_whole: kept.form.is_whole || given.form.is_whole,
+        is_last: kept.form.is_last,
+        headers: match (has_place, given.form.headers.is_empty()) {
+            (true, _) => Vec::new(),
+            (false, true) => kept.form.headers.clone(),
+            (false, false) => given.form.headers,
+        },
     };
     Ok(Kept {
         index: 0,
@@ -289,6 +327,27 @@ fn merged(old: Option<&Kept>, draft: Draft) -> Result<Kept, String> {
             form,
         },
     })
+}
+
+/// The number of matches and the place, each as it was if it is not given. Also
+/// says whether a place is given.
+fn with_place(kept: &str, given: &str) -> (String, bool) {
+    let split = |argument: &str| -> (String, Option<String>) {
+        let argument = argument.trim();
+        match argument.strip_prefix("in ") {
+            Some(place) => (String::new(), Some(place.to_owned())),
+            None => match argument.split_once(" in ") {
+                Some((count, place)) => (count.to_owned(), Some(place.to_owned())),
+                None => (argument.to_owned(), None),
+            },
+        }
+    };
+    let ((old_count, old_place), (count, place)) = (split(kept), split(given));
+    let has_place = place.is_some();
+    let count = if count.is_empty() { old_count } else { count };
+    let place = place.or(old_place).map(|place| format!("in {place}"));
+    let words = [count, place.unwrap_or_default()];
+    (words.join(" ").trim().to_owned(), has_place)
 }
 
 /// A line that was wrong in the old text, and that the new text repeats. It
@@ -340,18 +399,32 @@ mod tests {
         let found = written("@@ edit 2\n@@ replace\nsame\nolder\n");
         assert_eq!(found.part("with"), Some(&new));
         assert_eq!(found.part("").unwrap(), &["same", "older"]);
-        assert_eq!(found.argument, "");
+        assert_eq!(found.argument, "in 5-9");
+        assert_eq!(
+            written("@@ edit 2\n@@ replace in *\nsame\nolder\n").argument,
+            "in *"
+        );
         // Another place. The number can be left out for the only one that failed.
         let found = written("@@ replace all\n");
         assert_eq!(
             (found.argument.as_str(), found.part("with")),
-            ("all", Some(&new))
+            ("all in 5-9", Some(&new))
         );
         assert_eq!(found.part("").unwrap(), &["same", "old"]);
         // Another new text.
         let found = written("@@ edit 2\n@@ replace\n@@ with\n");
         assert_eq!(found.part("with"), Some(&Vec::new()));
         assert_eq!(found.argument, "in 5-9");
+        let found = written("@@ edit 2\n@@ with\nx\n");
+        assert_eq!(
+            (found.keyword.as_str(), found.part("with").unwrap().len()),
+            ("replace", 1)
+        );
+        // A patch.
+        let found = "@@ edit 2\n*** Begin Patch\n*** Update File: b\n@@\n-q\n+r\n*** End Patch\n@@ drop 1\n";
+        let edits = correct(found).unwrap();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].written.part("").unwrap(), &["q"]);
         // Another kind of edit.
         assert_eq!(written("@@ edit 2\n@@ append\nz\n").keyword, "append");
         // Nothing at all: the file can be another one now.
@@ -382,6 +455,7 @@ mod tests {
     fn mistakes() {
         for (input, part) in [
             ("@@ edit 2\n", "has no edit below it"),
+            ("@@ edit 2\n@@ insert\nx\n", "has no part 'insert'"),
             ("@@ edit x\n@@ append\n1\n", "needs the number"),
             ("@@ drop 9\n", "there is no edit 9"),
             ("@@ drop 1\n@@ drop 2\n@@ drop 3\n", "no edit is left"),
@@ -390,7 +464,7 @@ mod tests {
                 "@@ edit 2\n@@ append\n1\n@@ edit 2\n@@ append\n2\n",
                 "given already",
             ),
-            ("@@ edit 2\n@@ replace foo\n", "cannot read 'foo'"),
+            ("@@ edit 2\n@@ replace foo\n", "cannot read 'foo"),
         ] {
             let error = correct(input).unwrap_err();
             assert!(error.contains(part), "{input}: {error}");

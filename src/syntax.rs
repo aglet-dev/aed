@@ -56,10 +56,19 @@ pub fn check(change: &Change, old: Option<&Parsed>) -> Option<SyntaxError> {
     let is_one_of = |list: &[&str]| list.contains(&extension.as_str());
     // An empty file is no mistake.
     if is_one_of(&JSON) && !change.new_text.trim().is_empty() {
-        let is_valid = |text: &str| json::parse(text).map(|_| ());
-        let was_valid = change.is_new || is_valid(&change.old_text).is_ok();
-        let error = is_valid(&change.new_text).err().filter(|_| was_valid)?;
-        return Some(of(Vec::new(), format!("is no valid JSON now: {error}")));
+        let was_strict = match json::parse(&change.old_text) {
+            Ok(old) => !old.is_relaxed,
+            Err(_) if change.is_new => false,
+            Err(_) => return None,
+        };
+        return match json::parse(&change.new_text) {
+            Err(error) => Some(of(Vec::new(), format!("is no valid JSON now: {error}"))),
+            Ok(new) if new.is_relaxed && was_strict => Some(of(
+                Vec::new(),
+                "has a comment or a trailing comma now, which plain JSON cannot have".to_owned(),
+            )),
+            Ok(_) => None,
+        };
     }
     if is_one_of(&XML) && !change.new_text.trim().is_empty() {
         let is_valid = |text: &str| xml::parse(text).map(|_| ());

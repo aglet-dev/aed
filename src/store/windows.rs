@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION,
-    ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_REMOVE_REPLACED, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_REMOVE_REPLACED, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK,
@@ -46,8 +46,9 @@ pub fn is_passing(error: &io::Error, path: &Path) -> bool {
     match code {
         ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED => !path.is_dir(),
         // Another aed can end and the next one begin between two looks, so one
-        // is not enough.
-        ERROR_FILE_NOT_FOUND => (0..5).any(|_| {
+        // is not enough. The second error is that of a file that is deleted
+        // while the system looks up its name.
+        ERROR_FILE_NOT_FOUND | ERROR_BAD_PATHNAME => (0..5).any(|_| {
             let is_there = is_there_or_replaced(path);
             if !is_there {
                 std::thread::sleep(Duration::from_millis(2));

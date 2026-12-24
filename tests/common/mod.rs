@@ -131,7 +131,10 @@ impl Workspace {
         let line = line
             .trim_end_matches(" <<'AED'")
             .trim_end_matches(" </dev/null");
-        let words = line.split(' ').map(str::to_owned);
+        // Some words are quoted on Windows.
+        let words = line
+            .split(' ')
+            .map(|word| word.trim_matches('"').to_owned());
         std::iter::once("retry".to_owned()).chain(words).collect()
     }
 

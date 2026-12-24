@@ -13,16 +13,17 @@ Name the files on the command line and give the edits on standard input:
   use std::path::Path;
   AED
 
-You need not read a file first. Text has to match exactly and exactly once. Only whole lines can
-have another indentation: then the new text gets that of the file. If any edit does not fit,
+You need not read a file first. Text has to match exactly and exactly once. Only the indentation
+of whole lines can be another: then the new text gets that of the file. If any edit does not fit,
 nothing is written, and every problem is listed with what the file has there.
 
   @@ file PATH         the file of the edits below; '*' is all of them. Not needed for one file
   @@ replace           old text, then '@@ with' and the new text
   @@ delete            text to delete. Whole lines go without leaving an empty one
   @@ before, @@ after  text to find, then '@@ insert' and whole lines to put above or below
-  @@ symbol A::open    all of the new code for this function or type, without the old one.
-                       Comments and attributes above it stay, unless the new code has its own
+  @@ symbol A::open    all of the new code for this function or type, without the old one and
+                       without the type around it. Comments and attributes above it stay,
+                       unless the new code has its own
   @@ block             first lines, '@@ to', last lines, '@@ with', new text: replaces all from
                        the first lines to the next place where the last ones are, both
                        included. Give whole lines
@@ -50,22 +51,24 @@ in the file stays as it is, comments included:
   @@ xml add PATH      an element to put at the end of the one at PATH; aed indents it
   @@ json delete PATH, @@ xml delete PATH
 
-Blocks of '<<<<<<< SEARCH' and patches of '*** Begin Patch' are read as well.
+Blocks of '<<<<<<< SEARCH' and patches of '*** Begin Patch' are read as well, but no file is
+deleted or moved.
 
 How to write them:
 - Always quote the word: <<'AED'. Then the shell changes nothing: no escaping of $, \ or `.
 - Lines between directives are taken as they are, empty ones too: put no empty line between
   edits. Text can start or end within a line. Nothing after '@@ with' deletes the old text.
-- After replace, regex, delete, before, after: '5' for exactly 5 matches, 'all' for all of
-  them; then 'in 40-80' or 'in Reader::open' to look only in these lines or that function:
-  @@ replace all in Reader::open
+- After replace, regex, delete, before, after: 'in 40-80' or 'in Reader::open' to look only in
+  these lines or that function; before it, '5' for exactly 5 matches or 'all' for all of them:
+  @@ replace in Reader::open, @@ replace all, @@ delete 2 in 40-80
 - Every edit is matched against the file as it was, so the order does not matter, line
   numbers stay valid, and no edit can change what another one wrote.
 - If a line of your text starts with '@@ ', choose another mark for all directives:
   aed apply notes.md --mark '%%' <<'AED', then '%% replace', '%% with' and so on.
 
 If it fails, the edits are kept, and the command to correct them is printed. It needs only the
-edits that did not fit, and of them only what is different: here, the new text stays.
+edits that did not fit, and of them only what is different: here, the new text stays, and so
+would 'in Reader::open'.
 
   aed retry k3f9m src/a.rs src/b.rs <<'AED'
   @@ edit 2

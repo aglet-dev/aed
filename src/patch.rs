@@ -87,6 +87,14 @@ pub fn parse(lines: &[&str]) -> Vec<Item> {
         reader.line(index + 1, line);
     }
     reader.end_section();
+    // The rest may be missing, so nothing of it counts.
+    let has = |wanted: &str| lines.iter().any(|line| line.trim_end() == wanted);
+    if has(BEGIN) && !has(END) {
+        reader.stray(
+            lines.len(),
+            format!("the patch has no '{END}', so it can be cut off"),
+        );
+    }
     reader.items
 }
 
@@ -335,7 +343,12 @@ mod tests {
             ("*** Update File: a\n@@\n+x\n", 2, "no old line"),
             ("*** Update File: a\n@@\n-x\ny\n", 4, "has to start with"),
             ("*** Add File: a\n+x\ny\nz\n", 3, "has to start with '+'"),
-            ("*** Begin Patch\nx\n", 2, "expected '*** Update File"),
+            (
+                "*** Begin Patch\nx\n*** End Patch\n",
+                2,
+                "expected '*** Update File",
+            ),
+            ("*** Begin Patch\n", 1, "can be cut off"),
         ] {
             let items = read(text);
             assert_eq!(items.len(), 1, "{text}");

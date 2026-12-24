@@ -4,6 +4,7 @@ pub mod batch;
 pub mod change;
 pub mod document;
 pub mod guard;
+pub mod head;
 pub mod indent;
 pub mod json;
 pub mod kept;

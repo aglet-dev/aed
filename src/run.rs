@@ -159,6 +159,9 @@ fn keep(request: &Request, data: &mut Data, work: Work) -> String {
         }
     };
     let mut files = request.files.clone();
+    if files.len() > 1 {
+        files.retain(|path| !batch.is_only_refused(&path.to_string_lossy()));
+    }
     for path in data.problems.iter().filter(undeclared) {
         let path = PathBuf::from(path.path.clone().unwrap_or_default());
         if !files.contains(&path) {
@@ -188,21 +191,23 @@ fn keep(request: &Request, data: &mut Data, work: Work) -> String {
         let _ = match batch.keyword(*number) {
             // What a patch asks for, and aed does not do.
             Some("patch") => writeln!(lines, "{mark} drop {number}"),
-            Some(keyword) => writeln!(lines, "{mark} edit {number}\n{mark} {keyword}\n..."),
+            Some(_) => {
+                let directive = batch.directive(*number).unwrap_or_default();
+                writeln!(lines, "{mark} edit {number}\n{mark} {directive}\n...")
+            }
             None => writeln!(lines, "{mark} edit {number}\n..."),
         };
     }
-    let mut keywords = batch
-        .failed
-        .iter()
-        .filter_map(|number| batch.keyword(*number));
+    // If the last correction was wrong, its problem says what is needed.
+    let failed = batch.failed.iter().filter(|_| !work.is_unchanged);
+    let mut keywords = failed.filter_map(|number| batch.keyword(*number));
     let stays = keywords.find_map(|keyword| match keyword {
         "replace" | "regex" | "block" | "lines" => Some("with"),
         "before" | "after" => Some("insert"),
         _ => None,
     });
     let stays = stays.map_or(String::new(), |part| {
-        format!(", and leave out what stays, such as '{mark} {part}' and its text")
+        format!(", and leave out what is right already, such as '{mark} {part}' and its text")
     });
     format!("{edits}; correct only {numbers}{stays}:\n{command} <<'AED'\n{lines}AED\n")
 }
@@ -363,6 +368,34 @@ fn charset_of(record: &Record, real: &Path) -> Option<Charset> {
     Charset::named(name)
         .ok()
         .filter(|charset| *charset != Charset::Utf8)
+}
+
+/// Why a file cannot be put back, and what can be done.
+fn newer_work(request: &Request, target: &Target) -> String {
+    let Ok(now) = std::fs::read(&target.real) else {
+        return "is not there any more".to_owned();
+    };
+    // Another change by aed can be taken back first.
+    let newer = Record::all().into_iter().find(|(_, _, record)| {
+        let index = record
+            .files
+            .iter()
+            .position(|file| file.real == target.real);
+        index.is_some_and(|index| record.standing(index, Some(&now)) == Standing::Changed)
+    });
+    let command = newer.and_then(|(id, _, record)| {
+        let files = record.files.iter();
+        let files = files.map(|file| here(&record, &file.shown, &file.real));
+        let args = arguments(request, "undo", &id, files.collect());
+        ard::resume::command_line(&args)
+    });
+    match command {
+        Some(command) => {
+            format!("was changed after that by aed; to take that back first: {command}")
+        }
+        None => "was changed after that, and aed does not overwrite newer work; edit it instead"
+            .to_owned(),
+    }
 }
 
 /// Lists the changes that can have been meant.
@@ -550,13 +583,14 @@ fn undo(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>> {
         .iter()
         .all(|standing| *standing == Standing::Undone)
     {
-        data.warnings.push(format!("'{id}' was undone already"));
+        let warning = format!("the files are as they were before '{id}' already");
+        data.warnings.push(warning);
     } else {
         let changed = files.iter().zip(&standings);
         let changed = changed.filter(|(_, standing)| **standing == Standing::Other);
         let problems: Vec<Problem> = changed
             .map(|(file, _)| {
-                let message = "was changed after that, and aed does not overwrite newer work; change it back with 'aed apply'";
+                let message = newer_work(request, &file.target);
                 Problem::new(Code::Changed, message).in_file(&file.target.shown)
             })
             .collect();

@@ -144,9 +144,27 @@ pub fn fit<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a String)>, text: &st
 }
 
 impl Fit {
-    /// From the indentation of a line to that of another one.
-    pub fn between(given: &str, there: &str) -> Option<Self> {
-        let (given, there) = (split(given).0, split(there).0);
+    /// From where some code is given to the depth of a line in the file.
+    pub fn of_code(code: &[String], there: &str) -> Option<Self> {
+        let (given, there) = (split(code.first()?).0, split(there).0);
+        // Spaces in a file that goes by tabs.
+        let step = step_of(&code.join("\n"));
+        if let Some(step) = step
+            && given.is_empty()
+            && !there.is_empty()
+            && only(there, '\t')
+            && code.iter().all(|line| only(split(line).0, ' '))
+        {
+            return Some(Self {
+                rule: Some(Rule::Steps {
+                    from: (' ', step),
+                    to: ('\t', 1),
+                    shift: there.len() as isize,
+                }),
+                seen: vec![(String::new(), there.to_owned())],
+                step: None,
+            });
+        }
         let rule = if let Some(more) = there.strip_suffix(given) {
             Rule::Add(more.to_owned())
         } else {
@@ -192,8 +210,48 @@ impl Fit {
 
     /// The lines as they should be in the file. `None` if that is not clear.
     pub fn lines(&self, lines: &[String]) -> Option<Body> {
+        if !self.is_same() && has_fixed_lines(lines) {
+            return None;
+        }
         lines.iter().map(|line| self.line(line)).collect()
     }
+}
+
+/// Whether a string goes over several lines that stand no deeper than the first
+/// line of all. Code is deeper there, so these lines are as they have to be.
+fn has_fixed_lines(lines: &[String]) -> bool {
+    const SIGNS: [&str; 3] = ["\"\"\"", "'''", "`"];
+    let depth = |line: &str| split(line).0.len();
+    let Some(first) = lines.iter().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let mut open: Option<&str> = None;
+    for line in lines {
+        if open.is_some() && !line.trim().is_empty() && depth(line) <= depth(first) {
+            return true;
+        }
+        let is_comment = ["//", "#", "*"]
+            .iter()
+            .any(|sign| line.trim().starts_with(sign));
+        match open {
+            Some("r#") if line.contains("\"#") => open = None,
+            Some(sign) if sign != "r#" && line.matches(sign).count() % 2 == 1 => open = None,
+            Some(_) => {}
+            None if is_comment => {}
+            None if line
+                .split("r#\"")
+                .nth(1)
+                .is_some_and(|rest| !rest.contains("\"#")) =>
+            {
+                open = Some("r#");
+            }
+            None => {
+                let is_odd = |sign: &&str| line.matches(sign).count() % 2 == 1;
+                open = SIGNS.into_iter().find(is_odd);
+            }
+        }
+    }
+    false
 }
 
 /// Spaces that a line mostly goes deeper than the one before.

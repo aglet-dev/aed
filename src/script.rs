@@ -404,25 +404,17 @@ impl<'a> Parser<'a> {
         let lines = lines.map(|line| line.strip_suffix('\r').unwrap_or(line));
         let lines: Vec<&str> = lines.collect();
         if patch::is_patch(&lines) {
-            for item in patch::parse(&lines) {
-                match item.found {
-                    Ok(written) => {
-                        self.target = item.path.map_or(Target::Only, Target::Path);
-                        self.add(item.line, written);
-                    }
-                    Err(message) if item.is_edit => {
-                        self.count += 1;
-                        self.broken.push(self.count);
-                        let problem = Problem::usage(message).at_input(item.line);
-                        self.problems.push(problem.of_edit(self.count));
-                    }
-                    Err(message) => self.stray(item.line, message),
-                }
-            }
-            return;
+            return self.patch(&lines, 0);
         }
-        for (index, line) in lines.into_iter().enumerate() {
-            self.line(index + 1, line);
+        let mut next = 0;
+        while let Some(line) = lines.get(next) {
+            // A patch can be the correction of one edit.
+            if self.number.is_some() && self.open.is_none() && patch::is_patch(&[line]) {
+                next = self.patch_part(&lines, next);
+                continue;
+            }
+            self.line(next + 1, line);
+            next += 1;
         }
         if let Some(block) = self.block.take() {
             self.fail_block(block.line, "has no '>>>>>>> REPLACE' at its end");
@@ -430,6 +422,40 @@ impl<'a> Parser<'a> {
         self.close();
         self.end_loose();
         self.end_number();
+    }
+
+    /// Reads the patch that starts in a line, up to the next correction. Returns
+    /// where that is.
+    fn patch_part(&mut self, lines: &[&str], start: usize) -> usize {
+        let is_correction = |line: &&str| {
+            let word = line.strip_prefix(self.mark).map(str::trim_start);
+            let word = word.and_then(|rest| rest.split(' ').next());
+            word.is_some_and(|word| CORRECTIONS.contains(&word))
+        };
+        let length = lines[start..].iter().position(is_correction);
+        let end = length.map_or(lines.len(), |length| start + length);
+        self.patch(&lines[start..end], start);
+        end
+    }
+
+    /// `before` is the number of lines above these.
+    fn patch(&mut self, lines: &[&str], before: usize) {
+        for item in patch::parse(lines) {
+            let line = before + item.line;
+            match item.found {
+                Ok(written) => {
+                    self.target = item.path.map_or(Target::Only, Target::Path);
+                    self.add(line, written);
+                }
+                Err(message) if item.is_edit => {
+                    self.count += 1;
+                    self.broken.push(self.count);
+                    let problem = Problem::usage(message).at_input(line);
+                    self.problems.push(problem.of_edit(self.count));
+                }
+                Err(message) => self.stray(line, message),
+            }
+        }
     }
 
     /// Adds an edit that is complete.
@@ -645,6 +671,16 @@ impl<'a> Parser<'a> {
     /// Adds `with`, `insert` or `to` to the edit that is open.
     fn part(&mut self, number: usize, word: &'a str) {
         let mark = self.mark;
+        if self.open.is_none() && self.is_retry {
+            // Only another part of an edit. The keyword is that of the old one.
+            self.end_loose();
+            self.count += 1;
+            self.open = Some(Open {
+                line: number,
+                written: Written::new("", ""),
+                is_broken: false,
+            });
+        }
         let Some(open) = &mut self.open else {
             return self.fail(number, format!("'{mark} {word}' without an edit before it"));
         };
@@ -658,6 +694,7 @@ impl<'a> Parser<'a> {
             .0
             .clone();
         let fits = match keyword {
+            "" => !open.written.parts.iter().any(|(other, _)| other == word),
             "replace" | "regex" => have.is_empty() && word == "with",
             "before" | "after" => have.is_empty() && word == "insert",
             "block" => {
@@ -950,6 +987,10 @@ impl<'a> Arguments<'a> {
             return Ok(None);
         }
         let scope = std::mem::take(&mut self.rest).trim();
+        // In a correction, this takes a place away.
+        if scope == "*" {
+            return Ok(None);
+        }
         if scope.is_empty() {
             return Err("'in' needs lines or a name, as in 'in 40-80' or 'in open'".to_owned());
         }

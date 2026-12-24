@@ -118,7 +118,8 @@ Edit files with `aed`, not python or `sed -i`. No need to read the file first.
   all of the new code of this function
   AED
 
-Each edit must match exactly once; `@@ replace 5` or `@@ replace all` for more.
+Each edit must match exactly once. `@@ replace in Reader::open` looks only there,
+and `@@ replace all` changes every match.
 Nothing is written unless every edit matches. If it fails, do not send all of it
 again: run the `aed retry` command that it prints, with only the correction.
 One short change: `aed replace 'old' 'new' file`. Run `aed --help` once for the
@@ -172,9 +173,10 @@ one are its text.
 - **All edits are matched against the file as it was.** Their order does not matter, line
   numbers stay valid, and no edit finds what another one wrote. Two that change the same
   text are an error.
-- `@@ symbol` leaves comments and attributes above the old code as they are, unless the new
-  code starts with its own. It is moved to the indentation of the old one, a text of several
-  lines in it included. If several have the name, give a line of it: `@@ symbol open@120`.
+- `@@ symbol` takes `Reader::open` and `Reader.open`. Give the code without the type around
+  it. Comments, attributes and decorators above it stay, unless the new code has its own
+  comments or its own attributes. It is moved to the indentation of the old one. If several
+  have the name, give a line of it: `@@ symbol open@120`.
 - Nothing after `@@ with` deletes the old text, and one empty line leaves an empty line.
 - If a line of the text starts with `@@ ` itself, as in a diff, choose another mark:
   `aed apply notes.md --mark '%%'`, then `%% replace`, `%% with` and so on.
@@ -226,6 +228,9 @@ edit 1: only the indentation of the old text was different; the new text got tha
 This does not happen if the lines are not nested in the same way, if the edit is about
 nothing but the indentation, or if it is not clear where new lines would belong, as with a
 mixture of tabs and spaces. It does not happen for `regex`, nor with a number or `all`.
+
+A single line without its indentation is found as a part of that line, so nothing is moved. If
+new lines then end up further left than it, there is a warning.
 
 ### Other formats
 
@@ -289,8 +294,9 @@ AED
 ```
 
 - An edit after `@@ edit 1` takes the place of edit 1. What it leaves out stays as it was:
-  here the new text of both, and the old text of the second one. If only one edit did not
-  fit, `@@ edit` can be left out as well.
+  here the new text of both, and the old text of the second one. That holds for the place as
+  well, such as `in Reader::open`; `in *` takes it away. `@@ with` alone gives another new text.
+- If only one edit did not fit, `@@ edit` can be left out.
 - `@@ drop 2` leaves out edit 2. `@@ edit 3` adds one if there was no edit 3.
 - Without any input, as with `</dev/null`, all edits are tried again as they are, such as with
   one more file on the command line.
@@ -320,8 +326,8 @@ they were before it, byte by byte, and removes files that it made.
 
 - All files of the change have to be named. If you leave some out, or do not know the id any
   more, the message has the whole command: try `aed undo src/main.rs`.
-- **If a file was changed since, nothing is undone,** by whomever it was. Undo the later change
-  first, or edit the file.
+- **If a file was changed since, nothing is undone,** by whomever it was. If that was `aed`, the
+  message has the command to take the later change back first.
 - An undo has an id as well, so it can be taken back itself.
 - Changes are kept for 7 days.
 
@@ -335,7 +341,8 @@ warning: src/limits.rs has a new syntax error, noticed at line 29; the change le
 ```
 
 It is only a notice, and the exit code stays 0. The parser can notice an error far below its
-cause, and may not know the newest syntax of a language.
+cause, and may not know the newest syntax of a language. It is no compiler: wrong indentation
+in Python, for example, is not noticed, and other kinds of files are not checked.
 
 
 Of more than 8 changed lines in one place, the first 4 and the last 2 are printed. The

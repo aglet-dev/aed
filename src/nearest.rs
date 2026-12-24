@@ -238,10 +238,23 @@ fn align(line: &[char], want: &[char]) -> usize {
         let pairs = have[from..].iter().zip(&text);
         pairs.take_while(|(a, b)| a.0 == b.0).count()
     };
+    // A word is rather wrong as a whole than from its middle on.
+    let is_inside = |index: usize| {
+        let before = have[index].1.checked_sub(1).map(|at| line[at]);
+        first.is_alphanumeric() && before.is_some_and(char::is_alphanumeric)
+    };
     let starts = (0..have.len()).filter(|index| have[*index].0 == first);
-    let best = starts.max_by_key(|index| (common(*index), usize::MAX - index));
+    let best = starts.max_by_key(|index| {
+        let common = common(*index);
+        let is_chance = common < text.len() / 2 && is_inside(*index);
+        (!is_chance, common, usize::MAX - index)
+    });
+    let best = best.filter(|index| common(*index) >= text.len() / 2 || !is_inside(*index));
     let Some(best) = best else {
-        return 0;
+        // From the first letter on, unless spaces are compared as well.
+        let is_open = want.first().is_some_and(|c| !is_blank(*c));
+        let blank = line.iter().take_while(|c| is_blank(**c)).count();
+        return if is_open { blank } else { 0 };
     };
     // What the text has before its first letter belongs to it.
     let blank = want.iter().take_while(|c| is_blank(**c)).count();

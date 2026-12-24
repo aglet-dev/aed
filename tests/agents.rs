@@ -165,6 +165,52 @@ fn a_place_can_be_given_later() {
     );
 }
 
+/// The place and the kind of match are part of what was meant.
+#[test]
+fn a_correction_stays_in_its_place() {
+    let text = "def f():\n    x = 1\ndef g():\n    x = 1\n    y = 20\n";
+    let workspace = Workspace::with(&[("a.py", text.as_bytes())]);
+    for (input, template) in [
+        (
+            "@@ replace in f\n    y = 3\n@@ with\n    y = 9\n",
+            "@@ edit 1\n@@ replace in f\n",
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a.py\n@@ def f():\n-    y = 3\n+    y = 9\n*** End Patch\n",
+            "@@ edit 1\n@@ replace\n",
+        ),
+    ] {
+        let output = workspace.apply(&["a.py"], input);
+        assert!(output.error.contains(template), "{}", output.error);
+        assert!(
+            output
+                .error
+                .contains("\n   1 | def f():\n   2 |     x = 1\n"),
+            "{}",
+            output.error
+        );
+        let refused = retry(&workspace, &output, "@@ edit 1\n@@ replace\n    y = 20\n");
+        assert_eq!(refused.exit, 1, "{}", refused.text());
+        assert_eq!(workspace.text("a.py"), text);
+        // Unless it is given up.
+        let done = retry(&workspace, &refused, "@@ edit 1\n@@ replace in *\n");
+        assert_eq!(done.exit, 0, "{}", done.text());
+        assert_eq!(workspace.text("a.py"), text.replace("y = 20", "y = 9"));
+        workspace.put("a.py", text);
+    }
+    // Whole lines, as the block says.
+    let output = workspace.apply(
+        &["a.py"],
+        "<<<<<<< SEARCH\n    y = 3\n=======\n    y = 4\n>>>>>>> REPLACE\n",
+    );
+    let refused = retry(&workspace, &output, "@@ edit 1\n@@ replace\n    y = 2\n");
+    assert!(
+        refused.error.contains("not found as whole lines"),
+        "{}",
+        refused.error
+    );
+}
+
 #[test]
 fn a_mistake_in_the_input_costs_only_that_edit() {
     let workspace = limits();
@@ -498,6 +544,49 @@ fn the_indentation_is_that_of_the_file() {
     );
 }
 
+/// One line without its indentation is a part of that line, as it always was.
+#[test]
+fn new_lines_that_are_not_moved() {
+    let before = "class A:\n    def f(self):\n        c()\n";
+    let note = "warning: edit 1: line 3 was given without its indentation";
+    for (input, after) in [
+        (
+            "@@ replace\nc()\n@@ with\nif k:\n    c()\n",
+            "        if k:\n    c()\n",
+        ),
+        ("@@ after\nc()\n@@ insert\nd()\n", "        c()\nd()\n"),
+    ] {
+        check_in(
+            "a.py",
+            before,
+            input,
+            &before.replace("        c()\n", after),
+            note,
+        );
+    }
+    let workspace = Workspace::with(&[("a.py", before.as_bytes())]);
+    let output = workspace.apply(
+        &["a.py"],
+        "@@ replace\nc()\n@@ with\nif k:\n            c()\n",
+    );
+    assert!(!output.out.contains("warning"), "{}", output.out);
+    // Nothing is left of a line that goes.
+    check_in(
+        "a.txt",
+        "a\n    b\nc\n",
+        "@@ delete\nb\n",
+        "a\nc\n",
+        "applied",
+    );
+    check_in(
+        "a.txt",
+        "a\n    b, c\n",
+        "@@ delete\nb, \n",
+        "a\n    c\n",
+        "applied",
+    );
+}
+
 /// The rest of the text still has to be the same, and there can be no doubt.
 #[test]
 fn only_the_indentation_can_differ() {
@@ -627,6 +716,7 @@ fn every_language_with_a_parser_is_checked() {
         ("a.kt", "fun a() {\n}\n", "fun a() {\n"),
         ("a.java", "class A {\n}\n", "class A {\n"),
         ("a.json", "{\"a\": 1}\n", "{\"a\": 1,, }\n"),
+        ("b.xcstrings", "{\"a\": 1}\n", "{\"a\": 1\n"),
         ("a.xml", "<a><b/></a>\n", "<a><b></a>\n"),
     ] {
         for (before, after, expected) in [
@@ -672,7 +762,7 @@ fn a_function_is_replaced_by_name() {
     check(
         "@@ symbol admits\n/// Always.\npub fn all(&self) -> bool {\n    true\n}\n",
         &format!("    /// Whether so many lines fit.\n    #[inline]\n{old}"),
-        "    /// Always.\n    pub fn all(&self) -> bool {\n        true\n    }\n",
+        "    /// Always.\n    #[inline]\n    pub fn all(&self) -> bool {\n        true\n    }\n",
         "moved to the indentation",
     );
     check(
@@ -786,6 +876,127 @@ fn a_name_that_is_not_clear() {
     );
 }
 
+/// Comments and attributes each stay unless the new code has its own.
+#[test]
+fn nothing_above_a_function_is_lost() {
+    for (name, before, symbol, code, after) in [
+        (
+            "a.rs",
+            "#[test]\nfn t() {}\n",
+            "t",
+            "use a::b;\n\n/// Doc.\nfn t() {\n    1;\n}",
+            "use a::b;\n\n/// Doc.\n#[test]\nfn t() {\n    1;\n}\n",
+        ),
+        (
+            "a.py",
+            "# Old.\n@app.route('/')\n@login\ndef f(a):\n    return a\n",
+            "f",
+            "def helper():\n    return 1\n\ndef f(a):\n    return helper()",
+            "def helper():\n    return 1\n\n# Old.\n@app.route('/')\n@login\ndef f(a):\n    return helper()\n",
+        ),
+        (
+            "a.ts",
+            "class A {\n  @Input()\n  go(): void {\n    a();\n  } // end\n}\n",
+            "A.go",
+            "/** New. */\ngo(): void {\n  b();\n}",
+            "class A {\n  /** New. */\n  @Input()\n  go(): void {\n    b();\n  } // end\n}\n",
+        ),
+        (
+            "a.go",
+            "package a\n\nfunc a() {\n\ttype T struct {\n\t}\n}\n",
+            "a",
+            "func a() {\n\tb()\n}",
+            "package a\n\nfunc a() {\n\tb()\n}\n",
+        ),
+        (
+            "a.java",
+            "class A {\n\tvoid a() {\n\t}\n}\n",
+            "a",
+            "void a() {\n  if (b) {\n    c();\n  }\n}",
+            "class A {\n\tvoid a() {\n\t\tif (b) {\n\t\t\tc();\n\t\t}\n\t}\n}\n",
+        ),
+    ] {
+        check_in(
+            name,
+            before,
+            &format!("@@ symbol {symbol}\n{code}\n"),
+            after,
+            "applied",
+        );
+    }
+    check_in(
+        "a.ts",
+        "export function a() {}\n",
+        "@@ symbol a\nfunction a() {\n}\n",
+        "function a() {\n}\n",
+        "had an 'export' before it",
+    );
+}
+
+#[test]
+fn code_that_cannot_take_the_place() {
+    for (name, before, symbol, code, message) in [
+        (
+            "a.py",
+            "class A:\n    def m(self):\n        return 1\n",
+            "A.m",
+            "class A:\n    def m(self):\n        return 2",
+            "without the type around it",
+        ),
+        (
+            "a.rs",
+            "impl S {\n    fn m() {}\n}\n",
+            "S::m",
+            "impl S {\n    fn m() {\n        1\n    }\n}",
+            "without the type around it",
+        ),
+        (
+            "a.rs",
+            "#[derive(Debug)]\nstruct S {\n    a: u8,\n}\n",
+            "S",
+            "impl S {}",
+            "nothing in it that could take the place",
+        ),
+        (
+            "a.rs",
+            "fn a() {}\n",
+            "a",
+            "fn b() {}\nfn c() {}",
+            "none is called 'a'",
+        ),
+        (
+            "a.ts",
+            "function o(a: string): string;\nfunction o(a: number): number;\nfunction o(a: any) {\n  return a;\n}\n",
+            "o",
+            "function o(a: string): string;\nfunction o(a: any) {\n  return b;\n}",
+            "is declared at line 1 as well",
+        ),
+        (
+            "a.py",
+            "class A:\n    def q(self):\n        s = \"\"\"\nSELECT 1\n\"\"\"\n",
+            "A.q",
+            "def q(self):\n    s = \"\"\"\nSELECT 2\n\"\"\"",
+            "a string of several lines would change",
+        ),
+    ] {
+        refuse_in(
+            name,
+            before,
+            &format!("@@ symbol {symbol}\n{code}\n"),
+            2,
+            message,
+        );
+    }
+    // A comment that goes with the code is moved with it.
+    check_in(
+        "a.py",
+        "class A:\n    def q(self):\n        pass\n",
+        "@@ symbol A.q\ndef q(self):\n    \"\"\"Doc.\n\n    More.\n    \"\"\"\n    return 1\n",
+        "class A:\n    def q(self):\n        \"\"\"Doc.\n\n        More.\n        \"\"\"\n        return 1\n",
+        "moved to the indentation",
+    );
+}
+
 // Other formats.
 
 #[test]
@@ -855,11 +1066,21 @@ fn mistakes_in_blocks() {
             3,
             "expected 1 match, found 2",
         ),
+        (
+            "*** Begin Patch\n*** Update File: b.txt\n@@\n-one\n+1\n",
+            2,
+            "can be cut off",
+        ),
+        (
+            "*** Begin Patch\n*** Update File: b.txt\n@@\n-one\n+1\n*** End of File\n*** End Patch\n",
+            1,
+            "not found at the end of the file, but it is at line 1",
+        ),
         // One after the other.
         (
             "<<<<<<< SEARCH\none\n=======\nsomething new\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nsomething new\n=======\n1\n>>>>>>> REPLACE\n",
             1,
-            "but edit 1 writes it. All edits are matched against the file as it was",
+            "'something new' is only in the new text of edit 1. All edits are matched against the file as it was",
         ),
     ] {
         refuse_in("b.txt", "one\nx\nx\n", input, exit, message);
@@ -988,7 +1209,7 @@ fn a_change_is_taken_back() {
     // Once is enough, and it can be taken back itself.
     let again = undo(&workspace, &output, &names);
     assert_eq!(again.exit, 0, "{}", again.text());
-    assert!(again.out.contains("was undone already"), "{}", again.out);
+    assert!(again.out.contains("already"), "{}", again.out);
     assert_eq!(workspace.files(), before);
     let redone = undo(&workspace, &undone, &names);
     assert_eq!(redone.exit, 0, "{}", redone.text());
@@ -1004,11 +1225,11 @@ fn newer_work_is_never_overwritten() {
     let before = workspace.files();
     let refused = undo(&workspace, &first, &files);
     assert_eq!(refused.exit, 4, "{}", refused.text());
-    assert!(
-        refused.error.contains("b.txt: was changed after that"),
-        "{}",
-        refused.error
+    let id = workspace.undo_id(&second);
+    let way = format!(
+        "b.txt: was changed after that by aed; to take that back first: aed undo {id} b.txt"
     );
+    assert!(refused.error.contains(&way), "{}", refused.error);
     assert!(!refused.error.contains("a.txt:"), "{}", refused.error);
     assert_eq!(workspace.files(), before, "not even the other file");
     // The last one first.
