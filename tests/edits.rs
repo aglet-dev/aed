@@ -281,10 +281,10 @@ fn nothing_is_written_if_one_edit_fails_and_all_problems_are_listed() {
     let output = workspace.apply(&[A, "b.txt"], input);
     assert_eq!(output.exit, 3);
     let lines: Vec<&str> = output.error.lines().collect();
-    assert_eq!(lines.len(), 3, "{}", output.error);
     assert_eq!(lines[0], "nothing written, exit 3");
     assert!(lines[1].starts_with("edit 2 (input line 6) replace: a.txt: not found"));
     assert!(lines[2].starts_with("edit 3 (input line 11) replace: b.txt: expected 1 match"));
+    assert!(lines[3].starts_with("all 3 edits are kept; correct only edits 2 and 3"));
     assert_eq!(workspace.text(A), "a\n");
     assert_eq!(workspace.text("b.txt"), "b b\n");
 }
@@ -717,7 +717,7 @@ fn hints_for_text_that_is_not_found() {
         ),
         (
             "a\n\tfoo();\n\tbar();\nb\n",
-            "    foo();\n    bar();",
+            "foo();\n        bar();",
             "(indentation)",
         ),
         (

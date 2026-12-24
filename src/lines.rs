@@ -1,5 +1,6 @@
 //! Compares two texts line by line.
 
+use std::hash::Hash;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,7 @@ pub fn changes(old: &str, new: &str) -> Vec<Change> {
 }
 
 /// The runs of lines that differ, by index.
-pub fn ranges(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
+pub fn ranges<T: Hash + Ord>(old: &[T], new: &[T]) -> Vec<(Range<usize>, Range<usize>)> {
     let deadline = Some(Instant::now() + MAX_TIME);
     let ops = capture_diff_slices_deadline(Algorithm::Myers, old, new, deadline);
     let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();

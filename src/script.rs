@@ -1,8 +1,13 @@
 //! Reads the edits from standard input.
 //!
 //! A line that starts with the mark, `@@` by default, and a space is a
-//! directive. All other lines are content, taken as they are.
+//! directive. All other lines are content, taken as they are. Outside of an
+//! edit, blocks of `<<<<<<< SEARCH` are read as well, and in place of all this,
+//! a patch as `apply_patch` takes it.
 
+use serde::{Deserialize, Serialize};
+
+use crate::patch;
 use crate::problem::Problem;
 
 pub const DEFAULT_MARK: &str = "@@";
@@ -19,7 +24,7 @@ pub enum Count {
 }
 
 /// The files that an edit is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     /// Nothing was said: the only file of the command line.
     Only,
@@ -33,6 +38,9 @@ pub enum Scope {
     Lines(usize, usize),
     /// A symbol, and a line in it if several have the name.
     Symbol(String, Option<usize>),
+    /// Below these lines, one after the other. If the last one starts a
+    /// function or type, only in that.
+    Below(Vec<String>),
 }
 
 /// What a text edit looks for.
@@ -41,6 +49,10 @@ pub struct Search {
     pub count: Count,
     pub scope: Option<Scope>,
     pub text: Body,
+    /// The text is no part of a line.
+    pub is_whole: bool,
+    /// The text ends the file.
+    pub is_last: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +95,12 @@ pub enum Op {
         last: Option<Body>,
         new: Body,
     },
+    /// A whole function or type, by name.
+    Symbol {
+        name: String,
+        line: Option<usize>,
+        new: Body,
+    },
     Append(Body),
     Create(Body),
     Section {
@@ -98,6 +116,8 @@ pub enum Op {
         value: Body,
     },
     Xml(Action, String, Body),
+    /// Something that another format can say, but that aed does not do.
+    Refused(String),
 }
 
 impl Op {
@@ -110,13 +130,79 @@ impl Op {
             Self::After(..) => "after",
             Self::Block { .. } => "block",
             Self::Lines { .. } => "lines",
+            Self::Symbol { .. } => "symbol",
             Self::Append(..) => "append",
             Self::Create(..) => "create",
             Self::Section { .. } => "section",
             Self::Json(..) => "json",
             Self::Xcstrings { .. } => "xcstrings",
             Self::Xml(..) => "xml",
+            Self::Refused(..) => "patch",
         }
+    }
+
+    /// The new text, if it is given as text.
+    pub fn new_text(&self) -> Option<&Body> {
+        match self {
+            Self::Replace(_, new)
+            | Self::Before(_, new)
+            | Self::After(_, new)
+            | Self::Append(new)
+            | Self::Create(new) => Some(new),
+            Self::Block { new, .. }
+            | Self::Lines { new, .. }
+            | Self::Symbol { new, .. }
+            | Self::Section { new, .. } => Some(new),
+            _ => None,
+        }
+    }
+}
+
+/// What a hunk of a patch, or a block of another format, says beyond its text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form {
+    pub is_whole: bool,
+    pub is_last: bool,
+    pub headers: Vec<String>,
+}
+
+/// An edit as it was given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub keyword: String,
+    pub argument: String,
+    /// The content after the keyword, and that after `to`, `with` or `insert`.
+    pub parts: Vec<(String, Body)>,
+    #[serde(default)]
+    pub form: Form,
+}
+
+impl Written {
+    pub fn new(keyword: &str, argument: &str) -> Self {
+        Self {
+            keyword: keyword.to_owned(),
+            argument: argument.to_owned(),
+            parts: vec![(String::new(), Body::new())],
+            form: Form::default(),
+        }
+    }
+
+    /// Whole lines in place of others.
+    pub fn replacement(old: Body, new: Body) -> Self {
+        Self {
+            keyword: "replace".to_owned(),
+            argument: String::new(),
+            parts: vec![(String::new(), old), ("with".to_owned(), new)],
+            form: Form {
+                is_whole: true,
+                ..Form::default()
+            },
+        }
+    }
+
+    pub fn part(&self, name: &str) -> Option<&Body> {
+        let mut parts = self.parts.iter();
+        parts.find(|(other, _)| other == name).map(|(_, body)| body)
     }
 }
 
@@ -124,25 +210,35 @@ impl Op {
 pub struct Edit {
     /// From 1.
     pub index: usize,
-    /// Line of the input that starts it. 0 if it came from arguments.
+    /// Line of the input that starts it. 0 if it came from arguments, or from
+    /// an earlier command.
     pub line: usize,
     pub target: Target,
     pub op: Op,
+    pub written: Written,
 }
 
-/// An edit of which not all lines have been read.
-struct Open<'a> {
-    line: usize,
-    target: Target,
-    keyword: &'a str,
-    argument: &'a str,
-    /// The content after the keyword, and that after `to`, `with` or `insert`.
-    parts: Vec<(&'a str, Body)>,
-    /// An error was reported already.
-    is_broken: bool,
+/// An edit of which not all parts have been checked.
+#[derive(Debug)]
+pub struct Draft {
+    /// In `aed retry`, the edit that this one takes the place of.
+    pub number: Option<usize>,
+    pub line: usize,
+    pub target: Target,
+    pub written: Written,
 }
 
-const KEYWORDS: [&str; 13] = [
+/// All that the input holds.
+#[derive(Debug, Default)]
+pub struct Input {
+    pub edits: Vec<Edit>,
+    pub problems: Vec<Problem>,
+    /// Numbers of the edits with mistakes. `None` if there is a mistake that
+    /// belongs to no edit, so that the numbers mean nothing.
+    pub broken: Option<Vec<usize>>,
+}
+
+const KEYWORDS: [&str; 14] = [
     "replace",
     "regex",
     "delete",
@@ -150,6 +246,7 @@ const KEYWORDS: [&str; 13] = [
     "after",
     "block",
     "lines",
+    "symbol",
     "append",
     "create",
     "section",
@@ -158,6 +255,8 @@ const KEYWORDS: [&str; 13] = [
     "xml",
 ];
 const PARTS: [&str; 3] = ["with", "insert", "to"];
+/// Only for `aed retry`.
+const CORRECTIONS: [&str; 2] = ["edit", "drop"];
 
 /// Whether the mark can be told from content.
 pub fn check_mark(mark: &str) -> Result<(), Problem> {
@@ -170,51 +269,202 @@ pub fn check_mark(mark: &str) -> Result<(), Problem> {
 }
 
 /// Returns every mistake it finds, not only the first.
-pub fn parse(input: &str, mark: &str) -> Result<Vec<Edit>, Vec<Problem>> {
-    let mut parser = Parser {
-        mark,
-        target: Target::Only,
-        open: None,
+pub fn parse(input: &str, mark: &str) -> Input {
+    let mut parser = Parser::new(mark, false);
+    parser.read(input);
+    let mut found = Input {
+        broken: (!parser.has_stray_mistake).then_some(parser.broken),
+        problems: parser.problems,
         edits: Vec::new(),
-        count: 0,
-        problems: Vec::new(),
     };
-    let input = input.strip_suffix('\n').unwrap_or(input);
-    for (index, line) in input.split('\n').enumerate() {
-        // A shell on Windows may end the lines with `\r\n`.
-        parser.line(index + 1, line.strip_suffix('\r').unwrap_or(line));
+    for (index, draft) in parser.drafts {
+        match finish(&draft.written, mark) {
+            Ok(op) => found.edits.push(Edit {
+                index,
+                line: draft.line,
+                target: draft.target,
+                op,
+                written: draft.written,
+            }),
+            Err(message) => {
+                let problem = Problem::usage(message).at_input(draft.line);
+                found.problems.push(problem.of_edit(index));
+                if let Some(broken) = &mut found.broken {
+                    broken.push(index);
+                }
+            }
+        }
     }
-    parser.close();
-    if parser.count == 0 && parser.problems.is_empty() {
+    found.problems.sort_by_key(|problem| problem.input_line);
+    if parser.count == 0 && found.problems.is_empty() {
         let message = format!("no edits in the input: it needs a line such as '{mark} replace'");
-        parser.problems.push(Problem::usage(message));
+        found.problems.push(Problem::usage(message));
+        found.broken = None;
     }
-    if parser.problems.is_empty() {
-        Ok(parser.edits)
-    } else {
-        Err(parser.problems)
+    found
+}
+
+/// The input of `aed retry`.
+#[derive(Debug, Default)]
+pub struct Corrections {
+    pub drafts: Vec<Draft>,
+    /// Edits to leave out, with the line that says so.
+    pub dropped: Vec<(usize, usize)>,
+}
+
+pub fn parse_corrections(input: &str, mark: &str) -> Result<Corrections, Vec<Problem>> {
+    let mut parser = Parser::new(mark, true);
+    parser.read(input);
+    if !parser.problems.is_empty() {
+        return Err(parser.problems);
     }
+    Ok(Corrections {
+        drafts: parser.drafts.into_iter().map(|(_, draft)| draft).collect(),
+        dropped: parser.dropped,
+    })
+}
+
+/// A block of the kind `<<<<<<< SEARCH`, `=======`, `>>>>>>> REPLACE`.
+struct Block {
+    line: usize,
+    old: Body,
+    /// `None` until the line that divides them.
+    new: Option<Body>,
+}
+
+/// An edit of which not all lines have been read.
+struct Open {
+    line: usize,
+    written: Written,
+    /// An error was reported already.
+    is_broken: bool,
 }
 
 struct Parser<'a> {
     mark: &'a str,
+    is_retry: bool,
     target: Target,
-    open: Option<Open<'a>>,
-    edits: Vec<Edit>,
+    /// Edits were read since the file was named.
+    is_target_used: bool,
+    open: Option<Open>,
+    block: Option<Block>,
+    /// Lines that belong to nothing so far: a path before a block, or a mistake.
+    loose: Vec<(usize, &'a str)>,
+    /// The last thing was a block, which can be followed by the end of a fence.
+    is_after_block: bool,
+    /// From `@@ edit N`, with its line, until the edit comes.
+    number: Option<(usize, usize)>,
+    drafts: Vec<(usize, Draft)>,
+    dropped: Vec<(usize, usize)>,
     /// Edits so far, those with mistakes included.
     count: usize,
+    broken: Vec<usize>,
+    has_stray_mistake: bool,
     problems: Vec<Problem>,
 }
 
+/// `<<<<<<< SEARCH`, with some more or fewer signs.
+fn is_fence(line: &str, sign: char, word: &str) -> bool {
+    let rest = line.trim_end().trim_start_matches(sign);
+    let count = line.trim_end().len() - rest.len();
+    (5..=9).contains(&count) && rest.trim_start() == word && (word.is_empty() || rest != word)
+}
+
+/// Whether a text has a whole block in it.
+pub fn holds_block(text: &Body) -> bool {
+    let has = |sign: char, word: &str| text.iter().any(|line| is_fence(line, sign, word));
+    has('<', "SEARCH") && has('>', "REPLACE")
+}
+
 impl<'a> Parser<'a> {
-    fn fail(&mut self, line: usize, message: String) {
-        self.problems.push(Problem::usage(message).at_input(line));
-        if let Some(open) = &mut self.open {
-            open.is_broken = true;
+    fn new(mark: &'a str, is_retry: bool) -> Self {
+        Self {
+            mark,
+            is_retry,
+            target: Target::Only,
+            is_target_used: false,
+            open: None,
+            block: None,
+            loose: Vec::new(),
+            is_after_block: false,
+            number: None,
+            drafts: Vec::new(),
+            dropped: Vec::new(),
+            count: 0,
+            broken: Vec::new(),
+            has_stray_mistake: false,
+            problems: Vec::new(),
         }
     }
 
+    fn read(&mut self, input: &'a str) {
+        let input = input.strip_suffix('\n').unwrap_or(input);
+        // A shell on Windows may end the lines with `\r\n`.
+        let lines = input.split('\n');
+        let lines = lines.map(|line| line.strip_suffix('\r').unwrap_or(line));
+        let lines: Vec<&str> = lines.collect();
+        if patch::is_patch(&lines) {
+            for item in patch::parse(&lines) {
+                match item.found {
+                    Ok(written) => {
+                        self.target = item.path.map_or(Target::Only, Target::Path);
+                        self.add(item.line, written);
+                    }
+                    Err(message) if item.is_edit => {
+                        self.count += 1;
+                        self.broken.push(self.count);
+                        let problem = Problem::usage(message).at_input(item.line);
+                        self.problems.push(problem.of_edit(self.count));
+                    }
+                    Err(message) => self.stray(item.line, message),
+                }
+            }
+            return;
+        }
+        for (index, line) in lines.into_iter().enumerate() {
+            self.line(index + 1, line);
+        }
+        if let Some(block) = self.block.take() {
+            self.fail_block(block.line, "has no '>>>>>>> REPLACE' at its end");
+        }
+        self.close();
+        self.end_loose();
+        self.end_number();
+    }
+
+    /// Adds an edit that is complete.
+    fn add(&mut self, line: usize, written: Written) {
+        self.count += 1;
+        self.is_target_used = true;
+        let draft = Draft {
+            number: self.number.take().map(|(_, number)| number),
+            line,
+            target: self.target.clone(),
+            written,
+        };
+        self.drafts.push((self.count, draft));
+    }
+
+    /// A mistake that belongs to no edit.
+    fn stray(&mut self, line: usize, message: String) {
+        self.has_stray_mistake = true;
+        self.problems.push(Problem::usage(message).at_input(line));
+    }
+
+    /// A mistake in the edit that is open, or in none.
+    fn fail(&mut self, line: usize, message: String) {
+        let Some(open) = &mut self.open else {
+            return self.stray(line, message);
+        };
+        open.is_broken = true;
+        let problem = Problem::usage(message).at_input(line);
+        self.problems.push(problem.of_edit(self.count));
+    }
+
     fn line(&mut self, number: usize, line: &'a str) {
+        if self.block.is_some() {
+            return self.block_line(number, line);
+        }
         let mark = self.mark;
         let directive = match line.strip_prefix(mark) {
             Some("") => "",
@@ -224,7 +474,9 @@ impl<'a> Parser<'a> {
         let (word, argument) = directive.split_once(' ').unwrap_or((directive, ""));
         if word == "file" {
             self.close();
+            self.end_loose();
             let path = argument.trim();
+            self.is_target_used = false;
             self.target = match path {
                 "" => {
                     self.fail(number, format!("'{mark} file' needs a path"));
@@ -233,15 +485,18 @@ impl<'a> Parser<'a> {
                 "*" => Target::Every,
                 path => Target::Path(path.to_owned()),
             };
+        } else if self.is_retry && CORRECTIONS.contains(&word) {
+            self.close();
+            self.end_loose();
+            self.end_number();
+            self.correction(number, word, argument);
         } else if KEYWORDS.contains(&word) {
             self.close();
+            self.end_loose();
             self.count += 1;
             self.open = Some(Open {
                 line: number,
-                target: self.target.clone(),
-                keyword: word,
-                argument,
-                parts: vec![("", Body::new())],
+                written: Written::new(word, argument),
                 is_broken: false,
             });
         } else if PARTS.contains(&word) && argument.trim().is_empty() {
@@ -251,18 +506,139 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn content(&mut self, number: usize, line: &str) {
-        match &mut self.open {
-            Some(open) => {
-                let (_, body) = open.parts.last_mut().expect("there is a first part");
-                body.push(line.to_owned());
+    /// `@@ edit 2` or `@@ drop 2`.
+    fn correction(&mut self, line: usize, word: &str, argument: &str) {
+        let mark = self.mark;
+        let edit = match argument.trim().parse() {
+            Ok(edit) if edit > 0 => edit,
+            _ => {
+                let message = format!("'{mark} {word}' needs the number of an edit");
+                return self.stray(line, message);
             }
-            None if line.trim().is_empty() => {}
+        };
+        let is_known = |known: &usize| *known == edit;
+        let given = self.drafts.iter().filter_map(|(_, draft)| draft.number);
+        let dropped = self.dropped.iter().map(|(_, dropped)| *dropped);
+        if given.chain(dropped).any(|known| is_known(&known)) {
+            let message = format!(
+                "edit {edit} was given already; to add one more edit, give it a number that is not in use"
+            );
+            return self.stray(line, message);
+        }
+        if word == "drop" {
+            self.dropped.push((line, edit));
+            return;
+        }
+        self.number = Some((line, edit));
+        // The next edit is for the file of the one that it replaces.
+        if self.is_target_used {
+            self.target = Target::Only;
+        }
+    }
+
+    /// Fails if there was `@@ edit N` without an edit.
+    fn end_number(&mut self) {
+        if let Some((line, edit)) = self.number.take() {
+            let mark = self.mark;
+            self.stray(line, format!(
+                "'{mark} edit {edit}' has no edit below it; to leave the edit out, use '{mark} drop {edit}'"
+            ));
+        }
+    }
+
+    fn content(&mut self, number: usize, line: &'a str) {
+        if let Some(open) = &mut self.open {
+            let (_, body) = open
+                .written
+                .parts
+                .last_mut()
+                .expect("there is a first part");
+            body.push(line.to_owned());
+        } else if is_fence(line, '<', "SEARCH") {
+            self.start_block(number);
+        } else if !line.trim().is_empty() {
+            self.loose.push((number, line));
+        }
+    }
+
+    /// Takes the path that can stand before a block.
+    fn start_block(&mut self, number: usize) {
+        let is_marker = |line: &str| line.trim_start().starts_with("```");
+        let mut loose = std::mem::take(&mut self.loose);
+        loose.retain(|(_, line)| !is_marker(line));
+        if let Some((_, line)) = loose.pop() {
+            let path = line.trim().trim_start_matches('#').trim_end_matches(':');
+            let path = path.trim().trim_matches(['`', '*']);
+            self.target = Target::Path(path.to_owned());
+            self.is_target_used = false;
+        }
+        self.loose = loose;
+        self.end_loose();
+        self.block = Some(Block {
+            line: number,
+            old: Body::new(),
+            new: None,
+        });
+    }
+
+    fn block_line(&mut self, number: usize, line: &str) {
+        let Some(block) = &mut self.block else {
+            return;
+        };
+        let start = block.line;
+        let is_divider = is_fence(line, '=', "");
+        match &mut block.new {
+            None if is_divider => block.new = Some(Body::new()),
+            None if !is_fence(line, '>', "REPLACE") => block.old.push(line.to_owned()),
             None => {
-                let mark = self.mark;
-                let message = format!("content before the first edit, such as '{mark} replace'");
-                self.fail(number, message);
+                self.block = None;
+                self.fail_block(start, "has no '=======' between the old and the new text");
             }
+            Some(_) if is_divider => {
+                self.block = None;
+                let message = format!(
+                    "has another line of '=' at input line {number}, so it is not clear where the old text ends; use '{} replace' instead",
+                    self.mark
+                );
+                self.fail_block(start, &message);
+            }
+            Some(new) if is_fence(line, '>', "REPLACE") => {
+                let (old, new) = (std::mem::take(&mut block.old), std::mem::take(new));
+                self.block = None;
+                self.is_after_block = true;
+                // Without old text, it is a new file.
+                let written = if old.iter().all(|line| line.trim().is_empty()) {
+                    let mut written = Written::new("create", "");
+                    written.parts[0].1 = new;
+                    written
+                } else {
+                    Written::replacement(old, new)
+                };
+                self.add(start, written);
+            }
+            Some(new) => new.push(line.to_owned()),
+        }
+    }
+
+    fn fail_block(&mut self, line: usize, message: &str) {
+        self.count += 1;
+        self.broken.push(self.count);
+        let message = format!("the SEARCH block {message}");
+        let problem = Problem::usage(message).at_input(line);
+        self.problems.push(problem.of_edit(self.count));
+        self.number = None;
+    }
+
+    /// Lines that turned out to belong to nothing.
+    fn end_loose(&mut self) {
+        let is_after_block = std::mem::take(&mut self.is_after_block);
+        let mut loose = std::mem::take(&mut self.loose).into_iter();
+        let is_marker = |line: &str| line.trim_start().starts_with("```");
+        let stray = loose.find(|(_, line)| !(is_after_block && is_marker(line)));
+        if let Some((number, _)) = stray {
+            let mark = self.mark;
+            let message = format!("content before the first edit, such as '{mark} replace'");
+            self.stray(number, message);
         }
     }
 
@@ -272,24 +648,34 @@ impl<'a> Parser<'a> {
         let Some(open) = &mut self.open else {
             return self.fail(number, format!("'{mark} {word}' without an edit before it"));
         };
-        let have = open.parts.last().expect("there is a first part").0;
-        let fits = match open.keyword {
+        let keyword = open.written.keyword.clone();
+        let keyword = keyword.as_str();
+        let have = open
+            .written
+            .parts
+            .last()
+            .expect("there is a first part")
+            .0
+            .clone();
+        let fits = match keyword {
             "replace" | "regex" => have.is_empty() && word == "with",
             "before" | "after" => have.is_empty() && word == "insert",
-            "block" => (have.is_empty() && word == "to") || (have == "to" && word == "with"),
-            "lines" => matches!((have, word), ("", "to" | "with") | ("to", "with")),
+            "block" => {
+                (have.is_empty() && (word == "to" || (word == "with" && self.is_retry)))
+                    || (have == "to" && word == "with")
+            }
+            "lines" => matches!((have.as_str(), word), ("", "to" | "with") | ("to", "with")),
             _ => false,
         };
         if fits {
-            open.parts.push((word, Body::new()));
+            open.written.parts.push((word.to_owned(), Body::new()));
             return;
         }
-        let keyword = open.keyword;
-        let after = match have {
+        let after = match have.as_str() {
             "" => format!("'{mark} {keyword}'"),
             have => format!("'{mark} {have}' of '{keyword}'"),
         };
-        let expected = match (keyword, have) {
+        let expected = match (keyword, have.as_str()) {
             ("replace" | "regex", "") => Some("with"),
             ("before" | "after", "") => Some("insert"),
             ("block", "") => Some("to"),
@@ -315,6 +701,9 @@ impl<'a> Parser<'a> {
                 "'{mark}' without a keyword. If this line is content, choose another mark with --mark, such as --mark '%%'"
             );
         }
+        if CORRECTIONS.contains(&word) {
+            return format!("'{mark} {word}' is for 'aed retry', which corrects earlier edits");
+        }
         let known = KEYWORDS.into_iter().chain(PARTS).chain(["file"]);
         let similar = if PARTS.contains(&word) {
             format!("nothing can follow '{mark} {word}', but there is '{argument}'")
@@ -336,32 +725,30 @@ impl<'a> Parser<'a> {
         let Some(open) = self.open.take() else {
             return;
         };
+        // `add` counts it again.
+        self.count -= 1;
         if open.is_broken {
+            self.count += 1;
+            self.broken.push(self.count);
+            self.number = None;
             return;
         }
-        let line = open.line;
-        let target = open.target.clone();
-        let index = self.count;
-        match finish(open, self.mark) {
-            Ok(op) => self.edits.push(Edit {
-                index,
-                line,
-                target,
-                op,
-            }),
-            Err(message) => self.problems.push(Problem::usage(message).at_input(line)),
-        }
+        self.add(open.line, open.written);
     }
 }
 
 /// Checks that all parts are there, and reads the arguments.
-fn finish(open: Open, mark: &str) -> Result<Op, String> {
-    let keyword = open.keyword;
+pub fn finish(written: &Written, mark: &str) -> Result<Op, String> {
+    let keyword = written.keyword.as_str();
+    if keyword == "patch" {
+        return Ok(Op::Refused(written.argument.clone()));
+    }
     let mut arguments = Arguments {
         keyword,
-        rest: open.argument,
+        rest: &written.argument,
     };
-    let last = open.parts.last().expect("there is a first part").0;
+    let last = written.parts.last().expect("there is a first part");
+    let last = last.0.as_str();
     let needed = match keyword {
         "replace" | "regex" | "block" | "lines" => "with",
         "before" | "after" => "insert",
@@ -375,7 +762,7 @@ fn finish(open: Open, mark: &str) -> Result<Op, String> {
         };
         return Err(format!("'{mark} {keyword}' has no '{mark} {missing}'"));
     }
-    let mut parts = open.parts.into_iter().map(|(_, body)| body);
+    let mut parts = written.parts.iter().map(|(_, body)| body.clone());
     let first = parts.next().expect("there is a first part");
     let mut next = || parts.next().expect("the parts were checked");
     let needs_text = |body: &Body, what: &str| {
@@ -388,10 +775,17 @@ fn finish(open: Open, mark: &str) -> Result<Op, String> {
     let op = match keyword {
         "replace" | "regex" | "delete" | "before" | "after" => {
             needs_text(&first, keyword)?;
+            let form = &written.form;
+            let below = Some(&form.headers).filter(|headers| !headers.is_empty());
             let search = Search {
                 count: arguments.count()?,
-                scope: arguments.scope()?,
+                scope: match below {
+                    Some(headers) => Some(Scope::Below(headers.clone())),
+                    None => arguments.scope()?,
+                },
                 text: first,
+                is_whole: form.is_whole,
+                is_last: form.is_last,
             };
             match keyword {
                 "replace" => Op::Replace(search, next()),
@@ -427,6 +821,27 @@ fn finish(open: Open, mark: &str) -> Result<Op, String> {
                 first,
                 last: rest.pop(),
                 new,
+            }
+        }
+        "symbol" => {
+            let name = std::mem::take(&mut arguments.rest).trim();
+            if name.is_empty() || read_lines(name).is_some() {
+                return Err(format!(
+                    "'{mark} symbol' needs the name of a function or type, as in '{mark} symbol Reader::open'"
+                ));
+            }
+            if first.iter().all(|line| line.trim().is_empty()) {
+                return Err(format!(
+                    "'{mark} symbol' has no new code below it; to delete code, use '{mark} delete' or '{mark} block'"
+                ));
+            }
+            let Scope::Symbol(name, line) = read_scope(name)? else {
+                unreachable!("lines were refused");
+            };
+            Op::Symbol {
+                name,
+                line,
+                new: first,
             }
         }
         "append" => Op::Append(first),
@@ -469,7 +884,7 @@ fn finish(open: Open, mark: &str) -> Result<Op, String> {
                 value: first,
             }
         }
-        _ => unreachable!("every keyword is handled"),
+        _ => return Err(format!("unknown edit '{mark} {keyword}'")),
     };
     arguments.end()?;
     Ok(op)
@@ -548,7 +963,7 @@ impl<'a> Arguments<'a> {
         let lines = self.word(|_| true).unwrap_or_default();
         match read_scope(lines)? {
             scope @ Scope::Lines(..) => Ok(Some(scope)),
-            Scope::Symbol(..) => Err(format!(
+            Scope::Symbol(..) | Scope::Below(..) => Err(format!(
                 "'section in' needs the line of the heading, not '{lines}'"
             )),
         }
@@ -607,7 +1022,7 @@ impl<'a> Arguments<'a> {
                 "; it takes a number or 'all', then 'in' and lines or a name. The text goes on the next line"
             }
             "block" => "; it takes 'in' and lines or a name. The text goes on the next line",
-            "append" | "create" => "; the text goes on the next line",
+            "append" | "create" | "symbol" => "; the text goes on the next line",
             _ => "",
         };
         Err(format!(
@@ -655,13 +1070,19 @@ fn read_scope(text: &str) -> Result<Scope, String> {
 mod tests {
     use super::*;
 
+    fn edits(input: &str, mark: &str) -> Vec<Edit> {
+        let found = parse(input, mark);
+        assert_eq!(found.problems, []);
+        found.edits
+    }
+
     fn ops(input: &str) -> Vec<Op> {
-        let edits = parse(input, DEFAULT_MARK).unwrap();
+        let edits = edits(input, DEFAULT_MARK);
         edits.into_iter().map(|edit| edit.op).collect()
     }
 
     fn message(input: &str) -> String {
-        let problems = parse(input, DEFAULT_MARK).unwrap_err();
+        let problems = parse(input, DEFAULT_MARK).problems;
         let lines: Vec<String> = problems.iter().map(Problem::to_string).collect();
         lines.join("\n")
     }
@@ -675,6 +1096,8 @@ mod tests {
             count,
             scope,
             text: body(text),
+            is_whole: false,
+            is_last: false,
         }
     }
 
@@ -749,8 +1172,7 @@ mod tests {
     fn a_file_line_holds_for_the_edits_below_it() {
         let input =
             "@@ append\n1\n@@ file a b.rs\n@@ append\n2\n@@ append\n3\n@@ file *\n@@ append\n4\n";
-        let targets: Vec<Target> = parse(input, "@@")
-            .unwrap()
+        let targets: Vec<Target> = edits(input, "@@")
             .into_iter()
             .map(|edit| edit.target)
             .collect();
@@ -767,10 +1189,10 @@ mod tests {
         assert_eq!(lines.len(), 5, "{text}");
         for (line, part) in lines.iter().zip([
             "input line 1: content before",
-            "input line 2: '@@ replace' has no '@@ with'",
-            "input line 7: unknown edit '@@ -1,3'",
-            "input line 8: the number of matches",
-            "input line 12: '@@ with' does not belong after '@@ append'",
+            "edit 1 (input line 2): '@@ replace' has no '@@ with'",
+            "edit 2 (input line 7): unknown edit '@@ -1,3'",
+            "edit 3 (input line 8): the number of matches",
+            "edit 4 (input line 12): '@@ with' does not belong after '@@ append'",
         ]) {
             assert!(line.starts_with(part), "{line}\n{part}");
         }
@@ -805,7 +1227,7 @@ mod tests {
 
     #[test]
     fn another_mark_makes_the_default_one_content() {
-        let edits = parse("%% append\n@@ replace\n%%x\n", "%%").unwrap();
+        let edits = edits("%% append\n@@ replace\n%%x\n", "%%");
         assert_eq!(edits[0].op, Op::Append(body(&["@@ replace", "%%x"])));
         assert!(check_mark("a b").is_err() && check_mark("").is_err() && check_mark("%%").is_ok());
     }

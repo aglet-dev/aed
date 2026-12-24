@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use aed::problem::Problem;
 use aed::report;
 use aed::run::{self, Command, Request, Response};
-use aed::script::{Count, DEFAULT_MARK, Edit, Op, Search, Target};
+use aed::script::{Count, DEFAULT_MARK, Edit, Op, Search, Target, Written};
 use clap::Parser;
 use clap::error::ErrorKind;
 
@@ -15,7 +15,7 @@ use clap::error::ErrorKind;
     version,
     arg_required_else_help = true,
     disable_help_subcommand = true,
-    override_usage = "aed apply FILE... <<'AED'\n       aed diff FILE... <<'AED'\n       aed replace OLD NEW FILE...",
+    override_usage = "aed apply FILE... <<'AED'\n       aed diff FILE... <<'AED'\n       aed replace OLD NEW FILE...\n       aed retry ID FILE... <<'AED'\n       aed undo ID FILE...",
     after_help = include_str!("help.txt")
 )]
 struct Cli {
@@ -68,6 +68,24 @@ enum Subcommand {
     /// Show what 'apply' would do, without writing
     #[command(after_help = SEE_HELP)]
     Diff(Input),
+    /// Correct the edits of a command that failed, and make all of them
+    #[command(after_help = SEE_HELP)]
+    Retry {
+        /// What the failed command has printed
+        id: String,
+        #[command(flatten)]
+        input: Input,
+    },
+    /// Take back a change
+    #[command(after_help = "\
+        Without an ID that is known, the last changes of the files are listed.")]
+    Undo {
+        /// What the change has printed
+        id: String,
+        /// The files that it has changed
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
     /// Replace one short text
     #[command(after_help = "\
         OLD has to be there exactly once, in all files together. If OLD or NEW starts with\n\
@@ -158,6 +176,7 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
     };
     let mut mark = DEFAULT_MARK.to_owned();
     let mut edits = None;
+    let mut given_id = None;
     let (command, files, more_files) = match cli.command {
         Subcommand::Apply(input) => {
             mark = input.mark;
@@ -166,6 +185,15 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
         Subcommand::Diff(input) => {
             mark = input.mark;
             (Command::Diff, input.files, input.more_files)
+        }
+        Subcommand::Retry { id, input } => {
+            mark = input.mark;
+            given_id = Some(id);
+            (Command::Retry, input.files, input.more_files)
+        }
+        Subcommand::Undo { id, files } => {
+            given_id = Some(id);
+            (Command::Undo, files, Vec::new())
         }
         Subcommand::Replace {
             old,
@@ -205,6 +233,8 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
                 count,
                 scope: None,
                 text: lines(&old),
+                is_whole: false,
+                is_last: false,
             };
             let new = lines(&new);
             edits = Some(vec![Edit {
@@ -216,12 +246,14 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
                 } else {
                     Op::Replace(search, new)
                 },
+                written: Written::default(),
             }]);
             (Command::Replace, files, more_files)
         }
     };
     Ok(Request {
         command,
+        id: given_id,
         files: files.into_iter().chain(more_files).collect(),
         edits,
         mark,

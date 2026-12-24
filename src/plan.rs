@@ -13,13 +13,15 @@ use ard::symbol::{self, Name};
 use ard::syntax::{self, Kind, Parsed, Symbol};
 use regex::RegexBuilder;
 
-use crate::document::{Document, Patch};
+use crate::document::{Document, Patch, spliced};
 use crate::guard::is_same_path;
+use crate::indent::{self, Fit};
 use crate::json::{self, Lookup, New};
 use crate::markdown;
-use crate::nearest;
+use crate::nearest::{self, Nearest};
 use crate::problem::{Candidate, Code, Problem};
-use crate::script::{Action, Body, Count, Edit, Op, Scope, Search, Target};
+use crate::report;
+use crate::script::{self, Action, Body, Count, Edit, Op, Scope, Search, Target};
 use crate::template;
 use crate::xml::{self, Xml};
 
@@ -59,7 +61,7 @@ impl Source {
     }
 
     /// The functions and types, if the language is known.
-    fn parsed(&self) -> Option<&Parsed> {
+    pub fn parsed(&self) -> Option<&Parsed> {
         let parse = || syntax::parse_text(Path::new(&self.shown), self.text()).ok();
         self.parsed.get_or_init(parse).as_ref()
     }
@@ -101,6 +103,9 @@ pub struct Done {
     /// `None` for any number.
     pub expected: Option<usize>,
     pub hits: Vec<Hit>,
+    /// Only the indentation of the old text was different, or the new code was
+    /// moved to where the old one stood.
+    pub is_indented: bool,
 }
 
 #[derive(Debug)]
@@ -121,6 +126,7 @@ struct JsonFile {
 
 struct Planner<'a> {
     sources: &'a [Source],
+    edits: &'a [Edit],
     patches: Vec<Vec<Patch>>,
     done: Vec<Done>,
     json: HashMap<usize, JsonFile>,
@@ -140,6 +146,7 @@ fn one<T>(problem: Problem) -> Result<T, Failed> {
 pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
     let mut planner = Planner {
         sources,
+        edits,
         patches: vec![Vec::new(); sources.len()],
         done: Vec::new(),
         json: HashMap::new(),
@@ -156,6 +163,10 @@ pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
         ..problem
     };
     for edit in edits {
+        if let Op::Refused(message) = &edit.op {
+            problems.push(labelled(edit, Problem::usage(message.clone())));
+            continue;
+        }
         let selected = match select(sources, &edit.target) {
             Ok(selected) => selected,
             Err(problem) => {
@@ -182,7 +193,14 @@ pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
                 _ => Some(selected.len()),
             },
             hits: Vec::new(),
+            is_indented: false,
         });
+        if edit.op.new_text().is_some_and(script::holds_block) {
+            planner.warnings.push(format!(
+                "edit {}: the text that was written has a SEARCH/REPLACE block in it; if that was meant as an edit, put '@@ file PATH' before it",
+                edit.index
+            ));
+        }
         if let Err(found) = planner.edit(edit, &selected) {
             problems.extend(found.into_iter().map(|problem| labelled(edit, problem)));
         }
@@ -305,6 +323,10 @@ fn describe(scope: &Scope) -> String {
         Scope::Lines(start, end) => format!("lines {start}-{end}"),
         Scope::Symbol(name, None) => format!("'{name}'"),
         Scope::Symbol(name, Some(line)) => format!("'{name}@{line}'"),
+        Scope::Below(headers) => {
+            let last = headers.last().map_or("", String::as_str);
+            format!("what '@@ {}' names", quoted(last))
+        }
     }
 }
 
@@ -408,6 +430,7 @@ impl<'a> Planner<'a> {
                 last,
                 new,
             } => self.lines(edit, source, (*start, *end), first, last.as_ref(), new),
+            Op::Symbol { name, line, new } => self.whole_symbol(edit, source, name, *line, new),
             Op::Section {
                 scope,
                 level,
@@ -424,6 +447,7 @@ impl<'a> Planner<'a> {
             Op::Replace(..) | Op::Regex(..) | Op::Delete(..) | Op::Before(..) | Op::After(..) => {
                 unreachable!("these can be for several files at once")
             }
+            Op::Refused(..) => unreachable!("it was refused"),
         }
     }
 
@@ -457,7 +481,11 @@ impl<'a> Planner<'a> {
         };
         let (start, end) = match scope {
             Scope::Lines(start, end) => (*start, *end),
-            Scope::Symbol(name, line) => self.symbol_lines(source, name, *line)?,
+            Scope::Symbol(name, line) => {
+                let symbol = self.symbol(source, name, *line, "in ")?;
+                (symbol.start, symbol.end)
+            }
+            Scope::Below(..) => unreachable!("only text edits have it, by way of `regions`"),
         };
         match document.line_range(start, end) {
             Some(range) => Ok(range),
@@ -470,12 +498,86 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn symbol_lines(
+    /// The parts of the text that are searched. They can overlap.
+    fn regions(&self, source: usize, scope: Option<&Scope>) -> Result<Vec<Range<usize>>, Failed> {
+        let Some(Scope::Below(headers)) = scope else {
+            return Ok(vec![self.within(source, scope)?]);
+        };
+        let document = self.document(source)?;
+        let text = document.text();
+        let whole = 0..text.len();
+        let mut regions = Vec::from([whole]);
+        for header in headers {
+            let below = |is_meant: &dyn Fn(&str) -> bool| -> Vec<Range<usize>> {
+                let mut found = Vec::new();
+                for region in &regions {
+                    let mut at = region.start;
+                    while at < region.end {
+                        let stop = document.line_stop(at);
+                        if is_meant(text[at..stop].trim()) {
+                            let end = self.end_of_header(source, at).unwrap_or(region.end);
+                            found.push(at..end.min(region.end));
+                        }
+                        at = stop + 1;
+                    }
+                }
+                found
+            };
+            let mut found = below(&|line| line == header);
+            if found.is_empty() {
+                found = below(&|line| line.starts_with(header));
+            }
+            if found.is_empty() {
+                let message = format!("the line '{}' after '@@' was not found", quoted(header));
+                let mut problem = Problem::not_found(message);
+                self.show_nearest(source, &mut problem, std::slice::from_ref(header), 1);
+                return self.fail(source, problem);
+            }
+            regions = found;
+        }
+        Ok(regions)
+    }
+
+    /// Where the function or type ends whose signature starts in this line.
+    fn end_of_header(&self, source: usize, at: usize) -> Option<usize> {
+        let document = self.sources[source].document.as_ref()?;
+        let line = document.line_of(at);
+        let symbols = &self.sources[source].parsed()?.symbols;
+        let mut symbols = symbols.iter().filter(|symbol| symbol.kind != Kind::Block);
+        let symbol =
+            symbols.find(|symbol| document.line_of(symbol.signature_range.start) == line)?;
+        Some(document.line_range(symbol.end, symbol.end)?.end)
+    }
+
+    /// Adds the place that is closest to the text. `first` is the line of the
+    /// file from which on it is looked for.
+    fn show_nearest(&self, source: usize, problem: &mut Problem, wanted: &[String], first: usize) {
+        let lines: Vec<&str> = self.sources[source].text().split('\n').collect();
+        if let Some((_, nearest)) = nearest::find(&lines[first - 1..], wanted) {
+            self.show(source, problem, nearest, first);
+        }
+    }
+
+    /// Adds a place with what is there. `first` is the line that the place
+    /// counts from.
+    fn show(&self, source: usize, problem: &mut Problem, mut nearest: Nearest, first: usize) {
+        nearest.start += first - 1;
+        nearest.end += first - 1;
+        nearest.line += first - 1;
+        let lines: Vec<&str> = self.sources[source].text().split('\n').collect();
+        let place = (nearest.start, nearest.end);
+        problem.excerpt = Some(report::excerpt(&lines, place, nearest.line));
+        problem.nearest = Some(nearest);
+    }
+
+    /// `before` is what stands before a name in the input.
+    fn symbol(
         &self,
         source: usize,
         name: &str,
         line: Option<usize>,
-    ) -> Result<(usize, usize), Failed> {
+        before: &str,
+    ) -> Result<&'a Symbol, Failed> {
         let file = &self.sources[source];
         let Some(parsed) = file.parsed() else {
             let extension = Path::new(&file.shown).extension();
@@ -488,7 +590,11 @@ impl<'a> Planner<'a> {
             } else {
                 what
             };
-            let message = format!("cannot find '{name}' {what}; give lines, as in 'in 40-80'");
+            let instead = match before {
+                "in " => "give lines, as in 'in 40-80'",
+                _ => "use '@@ block'",
+            };
+            let message = format!("cannot find '{name}' {what}; {instead}");
             return self.fail(source, Problem::usage(message));
         };
         let query = Name::new(name, parsed.language);
@@ -541,10 +647,10 @@ impl<'a> Planner<'a> {
                     .iter()
                     .all(|other| (other.start, other.end) == (first.start, first.end))
                 {
-                    return Ok((first.start, first.end));
+                    return Ok(first);
                 }
                 let message = format!(
-                    "'{name}' is the name of {}: {}. Take one, as in 'in {name}@{}'",
+                    "'{name}' is the name of {}: {}. Take one, as in '{before}{name}@{}'",
                     plural(selected.len(), "symbol"),
                     show(selected),
                     first.start
@@ -597,9 +703,22 @@ impl<'a> Planner<'a> {
             });
             overlapping = 0;
         }
+        let mut fitted = None;
         if matches.is_empty() {
-            return one(self.missing(op, search, new, selected));
+            match self.fitted(op, search, new, selected) {
+                Ok(Some((found, new))) => {
+                    matches.push(found);
+                    fitted = Some(new);
+                    self.done
+                        .last_mut()
+                        .expect("an edit is being made")
+                        .is_indented = true;
+                }
+                Ok(None) => return one(self.missing(op, search, new, selected)),
+                Err(problem) => return one(problem),
+            }
         }
+        let new = fitted.as_ref().unwrap_or(new);
         if let Count::Exactly(count) = search.count
             && (matches.len() != count || (count == 1 && overlapping > 0))
         {
@@ -656,11 +775,21 @@ impl<'a> Planner<'a> {
         search: &Search,
         overlapping: &mut usize,
     ) -> Result<Vec<Match>, Failed> {
-        let within = self.within(source, search.scope.as_ref())?;
-        let text = self.sources[source].text();
+        let regions = self.regions(source, search.scope.as_ref())?;
+        let document = self.document(source)?;
+        let text = document.text();
+        let found = regions
+            .into_iter()
+            .flat_map(|region| places(text, &search.text, region));
+        let mut found: Vec<Range<usize>> = found
+            .filter(|range| !search.is_whole || document.is_whole_lines(range))
+            .filter(|range| !search.is_last || range.end + 1 >= text.len())
+            .collect();
+        found.sort_by_key(|range| range.start);
+        found.dedup();
         let mut matches: Vec<Match> = Vec::new();
         let mut end = 0;
-        for range in places(text, &search.text, within) {
+        for range in found {
             if range.start < end {
                 *overlapping += 1;
                 continue;
@@ -673,6 +802,121 @@ impl<'a> Planner<'a> {
             });
         }
         Ok(matches)
+    }
+
+    /// The only place that is the same apart from its indentation, and the new
+    /// text with the indentation of the file. An error if there are several.
+    fn fitted(
+        &self,
+        op: &Op,
+        search: &Search,
+        new: &Body,
+        selected: &[usize],
+    ) -> Result<Option<(Match, Body)>, Problem> {
+        let is_replacement = matches!(op, Op::Replace(..));
+        if matches!(op, Op::Regex(..))
+            || search.count != Count::Exactly(1)
+            || (is_replacement && indent::is_reindent(&search.text, new))
+        {
+            return Ok(None);
+        }
+        // The text as it is given counts more, wherever it is.
+        let has = |wanted: &Body| {
+            self.sources.iter().any(|source| {
+                let text = source.text();
+                !places(text, wanted, 0..text.len()).is_empty()
+            })
+        };
+        let is_done =
+            |new: &Body| is_replacement && join(new).trim().len() >= MIN_APPLIED && has(new);
+        if is_done(new) || (!search.is_whole && has(&search.text)) {
+            return Ok(None);
+        }
+        let mut found: Vec<(usize, Range<usize>)> = Vec::new();
+        for source in selected {
+            let Ok(regions) = self.regions(*source, search.scope.as_ref()) else {
+                return Ok(None);
+            };
+            let mut here = Vec::new();
+            for region in regions {
+                here.extend(self.same_apart_from_indentation(*source, &search.text, region));
+            }
+            here.sort_by_key(|range| range.start);
+            here.dedup();
+            let end = self.sources[*source].text().len();
+            here.retain(|range| !search.is_last || range.end + 1 >= end);
+            found.extend(here.into_iter().map(|range| (*source, range)));
+        }
+        let (source, range) = match found.as_slice() {
+            [] => return Ok(None),
+            [found] => found.clone(),
+            several => {
+                let places = several.iter();
+                let places = places.filter_map(|(source, range)| self.candidate(*source, range));
+                let places: Vec<Candidate> = places.collect();
+                let lines = list(places.iter().map(|place| place.start));
+                let mut problem = Problem::not_found(format!(
+                    "not found; with another indentation it is there {} times: lines {lines}. Give the indentation, or look only in a part with 'in NAME' or 'in 40-80'",
+                    several.len()
+                ));
+                problem.candidates = Some(places.into_iter().take(MAX_CANDIDATES).collect());
+                if let [source] = selected {
+                    problem.path = Some(self.sources[*source].shown.clone());
+                }
+                return Err(problem);
+            }
+        };
+        let new = if new.is_empty() {
+            Body::new()
+        } else {
+            let text = self.sources[source].text();
+            let lines = text[range.clone()].split('\n');
+            let fit = indent::fit(lines.zip(&search.text), text);
+            let Some(new) = fit.and_then(|fit| fit.lines(new)) else {
+                return Ok(None);
+            };
+            new
+        };
+        if is_done(&new) {
+            return Ok(None);
+        }
+        let found = Match {
+            source,
+            range,
+            filled: None,
+        };
+        Ok(Some((found, new)))
+    }
+
+    /// Whole lines that differ from the text in their indentation only.
+    fn same_apart_from_indentation(
+        &self,
+        source: usize,
+        wanted: &Body,
+        within: Range<usize>,
+    ) -> Vec<Range<usize>> {
+        let Some(document) = &self.sources[source].document else {
+            return Vec::new();
+        };
+        let text = &document.text()[within.clone()];
+        let lines: Vec<&str> = text
+            .strip_suffix('\n')
+            .unwrap_or(text)
+            .split('\n')
+            .collect();
+        let mut found = Vec::new();
+        let mut start = within.start;
+        for (index, line) in lines.iter().enumerate() {
+            let here = lines.get(index..index + wanted.len());
+            if let Some(here) = here.filter(|here| indent::is_same(here, wanted)) {
+                let length: usize = here.iter().map(|line| line.len() + 1).sum();
+                found.push(start..start + length - 1);
+            }
+            start += line.len() + 1;
+        }
+        // A part can start or end within a line.
+        found.retain(|range| document.is_whole_lines(range));
+        found
     }
 
     fn regex_matches(
@@ -808,6 +1052,19 @@ impl<'a> Planner<'a> {
             }
             return plain(format!("not found{scope}"));
         }
+        if search.is_whole {
+            for source in selected {
+                let document = self.sources[*source].document.as_ref();
+                let regions = self.regions(*source, within).unwrap_or_default();
+                let text = self.sources[*source].text();
+                let part = regions
+                    .into_iter()
+                    .find_map(|region| places(text, &search.text, region).into_iter().next());
+                if let (Some(document), Some(part)) = (document, part) {
+                    return self.not_whole_line(*source, document, "not found", &part);
+                }
+            }
+        }
         // Somewhere else.
         let line_in = |source: usize, wanted: &Body| {
             let document = self.sources[source].document.as_ref()?;
@@ -828,6 +1085,24 @@ impl<'a> Planner<'a> {
                 let other = &source.shown;
                 return plain(format!("not found, but it is in {other} at line {line}"));
             }
+        }
+        // An agent can expect that the edits are made one after the other.
+        let wanted = join(&search.text);
+        let current = self.done.last().map(|done| done.index);
+        let other = self.edits.iter().find(|edit| {
+            Some(edit.index) != current
+                && edit
+                    .op
+                    .new_text()
+                    .is_some_and(|new| join(new).contains(&wanted))
+        });
+        if wanted.trim().len() >= MIN_APPLIED
+            && let Some(other) = other
+        {
+            return plain(format!(
+                "not found{scope}, but edit {} writes it. All edits are matched against the file as it was: join the two",
+                other.index
+            ));
         }
         // Only the empty lines around it are too many.
         let is_empty = |line: &&String| line.trim().is_empty();
@@ -855,10 +1130,11 @@ impl<'a> Planner<'a> {
         if applied.trim().len() >= MIN_APPLIED && matches!(op, Op::Replace(..)) {
             for source in selected {
                 if let Some(line) = line_in(*source, new) {
-                    return of(
-                        *source,
-                        format!("not found{scope}, but the new text is at line {line} already"),
-                    );
+                    let message =
+                        format!("not found{scope}, but the new text is at line {line} already");
+                    let mut problem = of(*source, message);
+                    self.show_nearest(*source, &mut problem, &search.text, 1);
+                    return problem;
                 }
             }
         }
@@ -873,7 +1149,7 @@ impl<'a> Planner<'a> {
         match closest {
             Some((_, source, nearest)) => {
                 let mut problem = of(source, format!("not found{scope}"));
-                problem.nearest = Some(nearest);
+                self.show(source, &mut problem, nearest, 1);
                 problem
             }
             None => match selected {
@@ -903,7 +1179,21 @@ impl<'a> Planner<'a> {
             whole.collect()
         };
         let of_scope = scope.map_or(String::new(), |scope| format!(" in {}", describe(scope)));
-        let starts = whole(first, within.clone());
+        let mut starts = whole(first, within.clone());
+        // The indentation of the first lines says that of all others.
+        let mut fitted = None;
+        if starts.is_empty() {
+            let same = self.same_apart_from_indentation(source, first, within.clone());
+            if let [start] = same.as_slice() {
+                let lines = text[start.clone()].split('\n');
+                let fit = indent::fit(lines.zip(first), text);
+                fitted = fit.and_then(|fit| Some((fit.lines(last)?, fit.lines(new)?)));
+                starts.extend(fitted.is_some().then(|| start.clone()));
+            }
+        }
+        let (last, new) = fitted
+            .as_ref()
+            .map_or((last, new), |(last, new)| (last, new));
         let start = match starts.as_slice() {
             [start] => start.clone(),
             [] => {
@@ -931,6 +1221,10 @@ impl<'a> Planner<'a> {
         };
         let range = start.start..end.end;
         self.add(source, range.clone(), put(document, &range, new, edit));
+        self.done
+            .last_mut()
+            .expect("an edit is being made")
+            .is_indented = fitted.is_some();
         Ok(())
     }
 
@@ -948,26 +1242,35 @@ impl<'a> Planner<'a> {
         };
         let text = document.text();
         if let Some(part) = places(text, wanted, within.clone()).first() {
-            let line = if document.line_start(part.start) == part.start {
-                document.line_of(part.end)
-            } else {
-                document.line_of(part.start)
-            };
-            return Problem::not_found(format!(
-                "{message} as whole lines; line {line} is, with its indentation: {}",
-                quoted(document.line(line))
-            ));
+            return self.not_whole_line(source, document, &message, part);
         }
         let mut problem = Problem::not_found(message);
         let first = document.line_of(within.start);
         let lines: Vec<&str> = text[within].split('\n').collect();
-        problem.nearest = nearest::find(&lines, wanted).map(|(_, mut nearest)| {
-            nearest.start += first - 1;
-            nearest.end += first - 1;
-            nearest.line += first - 1;
-            nearest
-        });
+        if let Some((_, nearest)) = nearest::find(&lines, wanted) {
+            self.show(source, &mut problem, nearest, first);
+        }
         problem
+    }
+
+    /// Text that starts or ends within a line where it should not.
+    fn not_whole_line(
+        &self,
+        source: usize,
+        document: &Document,
+        message: &str,
+        part: &Range<usize>,
+    ) -> Problem {
+        let line = if document.line_start(part.start) == part.start {
+            document.line_of(part.end)
+        } else {
+            document.line_of(part.start)
+        };
+        let message = format!(
+            "{message} as whole lines; line {line} is, with its indentation: {}",
+            quoted(document.line(line))
+        );
+        Problem::not_found(message).in_file(&self.sources[source].shown)
     }
 
     fn lines(
@@ -993,6 +1296,34 @@ impl<'a> Planner<'a> {
         };
         if is_right {
             self.add(source, range.clone(), put(document, &range, new, edit));
+            return Ok(());
+        }
+        // The place is certain, so only the text has to be the same.
+        let ends = last.map_or(0, Vec::len);
+        let pairs = (first.len() + ends <= have.len()).then(|| {
+            let from_start = have.iter().copied().zip(first);
+            let from_end = have[have.len() - ends..].iter().copied();
+            from_start.chain(from_end.zip(last.into_iter().flatten()))
+        });
+        let given: Body = first
+            .iter()
+            .chain(last.into_iter().flatten())
+            .cloned()
+            .collect();
+        let is_same = (last.is_some() || first.len() == have.len())
+            && first.len() + ends <= have.len()
+            && indent::is_same(&have[..first.len()], first)
+            && last.is_none_or(|last| indent::is_same(&have[have.len() - ends..], last));
+        if is_same
+            && !indent::is_reindent(&given, new)
+            && let Some(fit) = pairs.and_then(|pairs| indent::fit(pairs, text))
+            && let Some(new) = fit.lines(new)
+        {
+            self.add(source, range.clone(), put(document, &range, &new, edit));
+            self.done
+                .last_mut()
+                .expect("an edit is being made")
+                .is_indented = true;
             return Ok(());
         }
         let what = describe(&Scope::Lines(start, end));
@@ -1021,17 +1352,131 @@ impl<'a> Planner<'a> {
         // Compared line by line where they should be.
         let given = first.iter().chain(last.into_iter().flatten());
         if given.count() <= have.len() {
-            problem.nearest = nearest::find(&have[..first.len()], first)
-                .map(|(_, nearest)| nearest)
-                .filter(|_| have[..first.len()] != *first)
-                .map(|mut nearest| {
-                    nearest.start += start - 1;
-                    nearest.end += start - 1;
-                    nearest.line += start - 1;
-                    nearest
-                });
+            let found = nearest::find(&have[..first.len()], first);
+            if let Some((_, nearest)) = found.filter(|_| have[..first.len()] != *first) {
+                self.show(source, &mut problem, nearest, start);
+            }
         }
+        // What is there, whatever was expected.
+        let lines: Vec<&str> = text.split('\n').collect();
+        let line = problem
+            .nearest
+            .as_ref()
+            .map_or(start, |nearest| nearest.line);
+        problem.excerpt = Some(report::excerpt(&lines, (start, end), line));
         self.fail(source, problem)
+    }
+
+    /// Puts new code in place of a function or type. Comments and attributes
+    /// above it stay, unless the new code starts with some.
+    fn whole_symbol(
+        &mut self,
+        edit: usize,
+        source: usize,
+        name: &str,
+        line: Option<usize>,
+        new: &Body,
+    ) -> Result<(), Failed> {
+        let document = self.document(source)?;
+        let text = document.text();
+        let symbol = self.symbol(source, name, line, "@@ symbol ")?;
+        let lines = document.line_range(symbol.start, symbol.end);
+        let lines = lines.expect("the symbol is in the text");
+        let signature = symbol.signature_range.start;
+        let is_blank = |line: &&String| line.trim().is_empty();
+        let before = new.iter().take_while(is_blank).count();
+        let after = new.iter().rev().take_while(is_blank).count();
+        let mut new = new[before..new.len() - after].to_vec();
+        // Something else in the same lines would go, too.
+        let is_apart = |other: &&Symbol| {
+            let is_beside = other.depth == symbol.depth
+                && other.signature_range != symbol.signature_range
+                && other.start <= symbol.end
+                && other.end >= symbol.start;
+            is_beside || (other.depth < symbol.depth && other.start == symbol.start)
+        };
+        let symbols = &self.sources[source]
+            .parsed()
+            .expect("the symbol was found")
+            .symbols;
+        if let Some(other) = symbols
+            .iter()
+            .filter(|other| other.kind != Kind::Block)
+            .find(is_apart)
+        {
+            let message = format!(
+                "'{name}' shares a line with '{}'; use '@@ replace'",
+                other.name
+            );
+            return self.fail(source, Problem::usage(message));
+        }
+        // To where the old code stands.
+        let own_line = document.line(document.line_of(signature));
+        let Some(fit) = Fit::between(&new[0], own_line) else {
+            let message = "the new code is indented with other characters than the old one";
+            return self.fail(source, Problem::usage(message));
+        };
+        let Some(moved) = fit.lines(&new) else {
+            let message = "the new code goes out further than its first line, or mixes tabs and spaces, so it cannot be moved to the place of the old one; give it the indentation of the file";
+            return self.fail(source, Problem::usage(message));
+        };
+        new = moved;
+        // What ends the statement, or divides it from the next one.
+        let last_line = |text: &str| text.trim_end().rsplit('}').next().map(str::to_owned);
+        let old_end = last_line(document.line(symbol.end)).unwrap_or_default();
+        if let Some(last) = new.last_mut()
+            && document.line(symbol.end).contains('}')
+            && last.contains('}')
+            && let Some(more) = old_end.strip_prefix(&last_line(last).unwrap_or_default())
+            && matches!(more, "," | ";")
+        {
+            last.truncate(last.trim_end().len());
+            last.push_str(more);
+        }
+        // How the new code reads in its place.
+        let whole = Patch {
+            start: lines.start,
+            end: lines.end,
+            new: join(&new),
+            edit,
+        };
+        let result = spliced(text, std::slice::from_ref(&whole));
+        let parsed = syntax::parse_text(Path::new(&self.sources[source].shown), &result);
+        let end = symbol.start + new.len() - 1;
+        let owner = |name: &str| name.rsplit_once("::").map(|(owner, _)| owner.to_owned());
+        let found = parsed
+            .iter()
+            .flat_map(|parsed| &parsed.symbols)
+            .find(|found| {
+                found.kind != Kind::Block
+                    && found.start >= symbol.start
+                    && found.end <= end
+                    && owner(&found.name) == owner(&symbol.name)
+            });
+        let Some(found) = found else {
+            let message = format!(
+                "the new code has no function or type in it that could take the place of '{name}': give all of it, with its signature"
+            );
+            return self.fail(source, Problem::usage(message));
+        };
+        let first = result.lines().nth(symbol.start - 1).unwrap_or_default();
+        let has_head =
+            found.signature_range.start > lines.start + first.len() - first.trim_start().len();
+        let range = if has_head {
+            lines
+        } else {
+            signature..lines.end
+        };
+        let is_within = document.line_start(range.start) != range.start;
+        if is_within {
+            new[0] = new[0].trim_start().to_owned();
+        }
+        self.add(source, range.clone(), put(document, &range, &new, edit));
+        self.done
+            .last_mut()
+            .expect("an edit is being made")
+            .is_indented = !fit.is_same();
+        Ok(())
     }
 
     fn section(

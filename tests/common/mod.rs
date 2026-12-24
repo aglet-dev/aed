@@ -111,6 +111,30 @@ impl Workspace {
         command
     }
 
+    /// The id that a change has printed.
+    #[track_caller]
+    pub fn undo_id(&self, output: &Output) -> String {
+        let line = output.out.lines().next().unwrap_or_default();
+        let id = line
+            .split_once("(undo: ")
+            .and_then(|(_, id)| id.strip_suffix(')'));
+        id.unwrap_or_else(|| panic!("no id: {}", output.text()))
+            .to_owned()
+    }
+
+    /// The command to correct the edits with, as arguments.
+    #[track_caller]
+    pub fn retry_args(&self, output: &Output) -> Vec<String> {
+        let mut lines = output.error.lines();
+        let start = lines.find_map(|line| Some(line.split_once("aed retry ")?.1));
+        let line = start.unwrap_or_else(|| panic!("no command: {}", output.text()));
+        let line = line
+            .trim_end_matches(" <<'AED'")
+            .trim_end_matches(" </dev/null");
+        let words = line.split(' ').map(str::to_owned);
+        std::iter::once("retry".to_owned()).chain(words).collect()
+    }
+
     /// For the temporary files of the program, next to the workspace.
     pub fn temporary(&self) -> PathBuf {
         let path = self.path.with_extension("tmp");

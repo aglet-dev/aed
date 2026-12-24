@@ -28,7 +28,7 @@ PYTHON_CHECKS = re.compile(
 )
 SED = re.compile(r"(?:^|[\s;&|(])g?sed\s+(?:-\S+\s+)*(?:-i|--in-place|-[a-zA-Z]*i)")
 PERL = re.compile(r"(?:^|[\s;&|(])perl\s+(?:-\S+\s+)*-\S*i")
-AED = re.compile(r"(?:^|[\s;&|(/])aed\s+(?:-\S+\s+(?:(?!apply|replace)[^-\s]\S*\s+)?)*(apply|replace)\b")
+AED = re.compile(r"(?:^|[\s;&|(/])aed\s+(?:-\S+\s+(?:(?!apply|replace|retry)[^-\s]\S*\s+)?)*(apply|replace|retry)\b")
 EXIT = re.compile(r"exit (?:code )?(\d+)", re.IGNORECASE)
 
 

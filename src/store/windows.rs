@@ -163,10 +163,19 @@ pub fn back_up(_path: &Path, backup: &Path) -> io::Result<bool> {
 }
 
 pub fn replace(path: &Path, new: &Path, backup: Option<&Path>) -> io::Result<()> {
-    // Programs that search for viruses open new files for a moment.
+    with_patience(|| replace_once(path, new, backup))
+}
+
+/// Takes a file away, to a name that is not in use.
+pub fn move_away(path: &Path, to: &Path) -> io::Result<()> {
+    with_patience(|| move_file(path, to, 0))
+}
+
+/// Programs that search for viruses open new files for a moment.
+fn with_patience(step: impl Fn() -> io::Result<()>) -> io::Result<()> {
     const TRIES: u32 = 20;
     for _ in 1..TRIES {
-        let result = replace_once(path, new, backup);
+        let result = step();
         let code = result.as_ref().err().and_then(io::Error::raw_os_error);
         let is_passing = matches!(
             code.unwrap_or_default() as u32,
@@ -177,7 +186,7 @@ pub fn replace(path: &Path, new: &Path, backup: Option<&Path>) -> io::Result<()>
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    replace_once(path, new, backup)
+    step()
 }
 
 fn replace_once(path: &Path, new: &Path, backup: Option<&Path>) -> io::Result<()> {

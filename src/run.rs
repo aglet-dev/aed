@@ -1,23 +1,30 @@
 //! Carries out one command: checks, reads, plans, writes and reports.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
+use crate::batch::Batch;
 use crate::change::Change;
 use crate::document::{Charset, Document, LineEnding, MAX_BYTES};
 use crate::guard::{Guard, Target, plain};
+use crate::kept::{self, Kind};
 use crate::plan::{self, Done, Plan, Source, plural};
 use crate::problem::{Code, Exit, Problem, exit_of};
 use crate::report::{self, Data, EditData, FileData, HitData, MAX_HITS, Outcome, Status};
-use crate::script::{self, Edit};
+use crate::script::{self, DEFAULT_MARK, Edit};
 use crate::store::{self, Failure, Locked};
+use crate::syntax;
+use crate::undo::{Record, Standing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Apply,
     Diff,
     Replace,
+    Retry,
+    Undo,
 }
 
 impl Command {
@@ -26,6 +33,8 @@ impl Command {
             Self::Apply => "apply",
             Self::Diff => "diff",
             Self::Replace => "replace",
+            Self::Retry => "retry",
+            Self::Undo => "undo",
         }
     }
 }
@@ -33,6 +42,8 @@ impl Command {
 #[derive(Debug)]
 pub struct Request {
     pub command: Command,
+    /// For `retry` and `undo`: what the earlier command has printed.
+    pub id: Option<String>,
     pub files: Vec<PathBuf>,
     /// Given as arguments. `None` if they come from standard input.
     pub edits: Option<Vec<Edit>>,
@@ -60,10 +71,32 @@ struct Opened {
     _lock: Option<Locked>,
 }
 
+/// Edits for which a hint shows how to correct them.
+const MAX_TEMPLATES: usize = 5;
+
+/// The edits, which are kept if they do not fit.
+#[derive(Default)]
+struct Work {
+    /// `None` if there is nothing to keep.
+    batch: Option<Batch>,
+    /// Of a batch that is kept already.
+    id: Option<String>,
+    /// The kept batch is to stay as it is, since the corrections have mistakes.
+    is_unchanged: bool,
+}
+
 pub fn run(request: &Request) -> Response {
     let mut data = Data::default();
-    match carry_out(request, &mut data) {
+    let mut work = Work::default();
+    let result = match request.command {
+        Command::Undo => undo(request, &mut data),
+        _ => carry_out(request, &mut data, &mut work),
+    };
+    match result {
         Ok(text) => {
+            if let Some(id) = &work.id {
+                kept::remove(Kind::Batch, id);
+            }
             let out = if request.is_json {
                 report::success_json(request.command.name(), &data) + "\n"
             } else {
@@ -75,14 +108,132 @@ pub fn run(request: &Request) -> Response {
                 exit: 0,
             }
         }
-        Err(problems) => {
+        Err(mut problems) => {
+            report::limit_excerpts(&mut problems, request.max_chars);
             data.problems = problems;
-            failed(request, &data)
+            let hint = keep(request, &mut data, work);
+            failed(request, &data, &hint)
         }
     }
 }
 
-fn failed(request: &Request, data: &Data) -> Response {
+/// Keeps the edits, and says how to go on from there.
+fn keep(request: &Request, data: &mut Data, work: Work) -> String {
+    let Some(mut batch) = work.batch else {
+        return String::new();
+    };
+    // What belongs to a protected file is not kept, not even as the input has
+    // it. After a write that went wrong, someone has to look first.
+    let is_barred =
+        |code: Code| matches!(code, Code::Protected | Code::OutsideRoot | Code::Partial);
+    let Ok(guard) = Guard::new(request.root.as_deref(), request.allows_generated) else {
+        return String::new();
+    };
+    let is_barred_path = |path: &str| {
+        let checked = guard.check(Path::new(path));
+        checked.is_err_and(|problem| is_barred(problem.code))
+    };
+    if data.problems.iter().any(|problem| is_barred(problem.code))
+        || batch.targets().any(is_barred_path)
+    {
+        return String::new();
+    }
+    let undeclared = |problem: &&Problem| problem.code == Code::UndeclaredFile;
+    if !work.is_unchanged {
+        let failed = data.problems.iter().filter(|problem| !undeclared(problem));
+        batch.failed = failed.filter_map(|problem| problem.edit).collect();
+        batch.failed.dedup();
+    }
+    let id = match work.id {
+        Some(id) if work.is_unchanged => Ok(id),
+        id => batch.save(id.as_deref()),
+    };
+    let id = match id {
+        Ok(id) => id,
+        Err(error) => {
+            let warning = format!("the edits could not be kept for 'aed retry': {error}");
+            data.warnings.push(warning);
+            return String::new();
+        }
+    };
+    let mut files = request.files.clone();
+    for path in data.problems.iter().filter(undeclared) {
+        let path = PathBuf::from(path.path.clone().unwrap_or_default());
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    let args = arguments(request, "retry", &id, files);
+    data.retry = ard::resume::json_args(&args);
+    let Some(command) = ard::resume::command_line(&args) else {
+        return String::new();
+    };
+    let edits = match batch.count() {
+        1 => "the edit is kept".to_owned(),
+        2 => "both edits are kept".to_owned(),
+        count => format!("all {count} edits are kept"),
+    };
+    let mark = &request.mark;
+    let numbers: Vec<String> = batch.failed.iter().map(usize::to_string).collect();
+    let numbers = match numbers.as_slice() {
+        [] => return format!("{edits}; to run it again: {command} </dev/null\n"),
+        [number] => format!("edit {number}"),
+        [before @ .., last] => format!("edits {} and {last}", before.join(", ")),
+    };
+    // What the corrections look like.
+    let mut lines = String::new();
+    for number in batch.failed.iter().take(MAX_TEMPLATES) {
+        let _ = match batch.keyword(*number) {
+            // What a patch asks for, and aed does not do.
+            Some("patch") => writeln!(lines, "{mark} drop {number}"),
+            Some(keyword) => writeln!(lines, "{mark} edit {number}\n{mark} {keyword}\n..."),
+            None => writeln!(lines, "{mark} edit {number}\n..."),
+        };
+    }
+    let mut keywords = batch
+        .failed
+        .iter()
+        .filter_map(|number| batch.keyword(*number));
+    let stays = keywords.find_map(|keyword| match keyword {
+        "replace" | "regex" | "block" | "lines" => Some("with"),
+        "before" | "after" => Some("insert"),
+        _ => None,
+    });
+    let stays = stays.map_or(String::new(), |part| {
+        format!(", and leave out what stays, such as '{mark} {part}' and its text")
+    });
+    format!("{edits}; correct only {numbers}{stays}:\n{command} <<'AED'\n{lines}AED\n")
+}
+
+/// A command with the options of this one that still matter.
+fn arguments(request: &Request, command: &str, id: &str, files: Vec<PathBuf>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["aed".into(), command.into(), id.into()];
+    args.extend(files.into_iter().map(|path| {
+        // A dash at the start would make it an option.
+        if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+            Path::new(".").join(path).into()
+        } else {
+            path.into()
+        }
+    }));
+    if let Some(root) = &request.root {
+        args.extend(["--root".into(), root.into()]);
+    }
+    if request.allows_generated {
+        args.push("--allow-generated".into());
+    }
+    if command == "retry" {
+        if let Some(encoding) = &request.encoding {
+            args.extend(["--encoding".into(), encoding.into()]);
+        }
+        if request.mark != DEFAULT_MARK {
+            args.extend(["--mark".into(), (&request.mark).into()]);
+        }
+    }
+    args
+}
+
+fn failed(request: &Request, data: &Data, hint: &str) -> Response {
     let exit = exit_of(&data.problems);
     let main = data.problems.iter().find(|one| one.code.exit() == exit);
     let main = main.expect("there is a problem with this exit code");
@@ -97,11 +248,15 @@ fn failed(request: &Request, data: &Data) -> Response {
         (Exit::RolledBack, _) => "writing failed, all files are as before",
         (Exit::Partial, _) => "writing failed, and not all files are as before",
         (_, Command::Diff) => "this would write nothing",
+        (_, Command::Undo) => "nothing undone",
         _ => "nothing written",
     };
     let mut error = format!("{what}, exit {}\n", exit as u8);
     for problem in &data.problems {
         let _ = writeln!(error, "{problem}");
+        if let Some(excerpt) = &problem.excerpt {
+            let _ = write!(error, "{excerpt}");
+        }
     }
     for file in &data.files {
         let state = match file.outcome {
@@ -117,6 +272,7 @@ fn failed(request: &Request, data: &Data) -> Response {
         error.push('\n');
     }
     push_warnings(&mut error, &data.warnings);
+    error += hint;
     Response {
         out: String::new(),
         error,
@@ -130,19 +286,20 @@ fn push_warnings(out: &mut String, warnings: &[String]) {
     }
 }
 
-fn carry_out(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>> {
+fn carry_out(request: &Request, data: &mut Data, work: &mut Work) -> Result<String, Vec<Problem>> {
     let single = |problem| vec![problem];
     script::check_mark(&request.mark).map_err(single)?;
     let encoding = request.encoding.as_deref().map(Charset::named);
     let encoding = encoding.transpose().map_err(single)?;
     let targets = check_paths(request)?;
     // Only now, when it is clear that no file with secrets is meant.
-    let edits = match &request.edits {
-        Some(edits) => edits.clone(),
-        None => script::parse(&read_input()?, &request.mark)?,
+    let edits = match (&request.edits, request.command) {
+        (Some(edits), _) => edits.clone(),
+        (None, Command::Retry) => corrected(request, work)?,
+        (None, _) => read_edits(request, work)?,
     };
     let is_writing = request.command != Command::Diff;
-    let opened = open_all(request, targets, encoding, is_writing)?;
+    let opened = open_all(request, targets, |_| encoding, is_writing)?;
     let (mut files, sources): (Vec<Opened>, Vec<Source>) = opened;
     data.warnings.extend(left_overs(&files));
     let plan = plan::plan(&sources, &edits)?;
@@ -155,11 +312,295 @@ fn carry_out(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>>
     data.removed = changes.iter().map(Change::removed).sum();
     data.files = describe_files(&files, &sources, &changes, encoding, is_writing);
     data.edits = describe_edits(&sources, &changes, &plan);
+    for (source, change) in sources.iter().zip(&changes) {
+        let old = source.document.as_ref().filter(|_| change.is_changed());
+        let old = old.filter(|old| old.text().len() <= syntax::MAX_CHECKED);
+        let old = old.and_then(|_| source.parsed());
+        data.syntax_errors.extend(syntax::check(change, old));
+    }
+    let errors = data.syntax_errors.iter();
+    let errors: Vec<String> = errors
+        .map(|error| format!("{} {}", error.path, error.message))
+        .collect();
+    data.warnings.extend(errors);
+    let befores: Vec<Option<&[u8]>> = sources
+        .iter()
+        .map(|source| source.document.as_ref().map(Document::bytes))
+        .collect();
     // Before anything is written, so that no mistake here can make a success
     // look like a failure.
-    let text = finish(request, &files, &sources, &changes, &plan, data);
+    let undo = is_writing.then(|| save_undo(request, &files, &befores, &changes, data));
+    let undo = undo.flatten();
+    let edits = plural(plan.done.len(), "edit");
+    let start = match request.command {
+        Command::Diff => format!("would apply {edits}"),
+        _ => format!("applied {edits}"),
+    };
+    let text = finish(
+        request, &files, &befores, &changes, &plan, data, &start, undo,
+    );
     if is_writing {
-        write_all(&files, &sources, &changes, data)?;
+        write_all(&files, &befores, &changes, data)?;
+    }
+    Ok(text)
+}
+
+/// The path of a recorded file, as it is named from here.
+fn here(record: &Record, shown: &str, real: &Path) -> PathBuf {
+    match std::fs::canonicalize(".") {
+        Ok(directory) if directory == record.directory => PathBuf::from(shown),
+        _ => plain(real),
+    }
+}
+
+/// How a recorded file was read. `None` if it says so itself.
+fn charset_of(record: &Record, real: &Path) -> Option<Charset> {
+    let file = record.files.iter().find(|file| file.real == real)?;
+    let name = file.encoding.as_deref()?;
+    let name = name.trim_end_matches("-bom");
+    Charset::named(name)
+        .ok()
+        .filter(|charset| *charset != Charset::Utf8)
+}
+
+/// Lists the changes that can have been meant.
+fn unknown_change(request: &Request, id: &str) -> Problem {
+    const MAX_LISTED: usize = 5;
+    let given = request
+        .files
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([Path::new(id)]);
+    let given: Vec<PathBuf> = given.filter_map(|path| store::resolve(path).ok()).collect();
+    let here_now = std::fs::canonicalize(".").unwrap_or_default();
+    let found = Record::all().into_iter().filter(|(_, _, record)| {
+        let mut files = record.files.iter();
+        if given.is_empty() {
+            record.directory == here_now
+        } else {
+            files.any(|file| given.contains(&file.real))
+        }
+    });
+    let lines = found.take(MAX_LISTED).filter_map(|(id, age, record)| {
+        let files = record.files.iter();
+        let files = files.map(|file| here(&record, &file.shown, &file.real));
+        let args = arguments(request, "undo", &id, files.collect());
+        let command = ard::resume::command_line(&args)?;
+        Some(format!("\n  {}: {command}", kept::ago(age)))
+    });
+    let lines: Vec<String> = lines.collect();
+    let known = match lines.as_slice() {
+        [] => "; there is none that can be undone. Changes are kept for 7 days".to_owned(),
+        lines => format!(". The last ones:{}", lines.concat()),
+    };
+    Problem::usage(format!(
+        "no change is kept as '{id}'; 'aed undo' needs the id that the change has printed, and then its files{known}"
+    ))
+}
+
+/// The edits of the standard input.
+fn read_edits(request: &Request, work: &mut Work) -> Result<Vec<Edit>, Vec<Problem>> {
+    let input = script::parse(&read_input()?, &request.mark);
+    if request.command == Command::Apply
+        && let Some(broken) = input.broken
+        && let Ok(directory) = std::fs::canonicalize(".")
+    {
+        let mut batch = Batch::new(directory, shown_files(request), &input.edits);
+        batch.missing = broken;
+        work.batch = Some(batch);
+    }
+    if input.problems.is_empty() {
+        Ok(input.edits)
+    } else {
+        Err(input.problems)
+    }
+}
+
+fn shown_files(request: &Request) -> Vec<String> {
+    let files = request.files.iter();
+    files
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The kept edits, with the corrections of the standard input.
+fn corrected(request: &Request, work: &mut Work) -> Result<Vec<Edit>, Vec<Problem>> {
+    let single = |problem| vec![problem];
+    let id = request.id.as_deref().unwrap_or_default();
+    let batch = Batch::load(id).map_err(single)?;
+    let Some(batch) = batch else {
+        return Err(vec![Problem::usage(format!(
+            "no edits are kept as '{id}'; 'aed retry' needs the id that the failed command has printed, and then all files. Edits are kept for 7 days, or until they fit"
+        ))]);
+    };
+    let here = std::fs::canonicalize(".").unwrap_or_default();
+    if batch.directory != here {
+        return Err(vec![Problem::usage(format!(
+            "these edits are for {}; run the command there",
+            plain(&batch.directory).display()
+        ))]);
+    }
+    let input = match io::stdin().is_terminal() {
+        true => String::new(),
+        false => read_input()?,
+    };
+    work.id = Some(id.to_owned());
+    work.is_unchanged = true;
+    let batch = work.batch.insert(batch);
+    let corrections = script::parse_corrections(&input, &request.mark)?;
+    let edits = batch.corrected(corrections, &request.mark)?;
+    *batch = Batch::new(here, shown_files(request), &edits);
+    work.is_unchanged = false;
+    Ok(edits)
+}
+
+/// Keeps what takes the change back. Returns the id.
+fn save_undo(
+    request: &Request,
+    files: &[Opened],
+    befores: &[Option<&[u8]>],
+    changes: &[Change],
+    data: &mut Data,
+) -> Option<String> {
+    let changed = || {
+        let all = files.iter().zip(befores).zip(changes);
+        all.filter(|(_, change)| change.is_changed())
+    };
+    changed().next()?;
+    let result = std::fs::canonicalize(".").and_then(|directory| {
+        let mut record = Record::new(directory);
+        for ((file, before), change) in changed() {
+            let after = (!change.is_deleted).then_some(change.new_bytes.as_slice());
+            let described = data.files.iter().find(|one| one.path == change.shown);
+            let encoding = described.and_then(|one| one.encoding.clone());
+            let real = file.target.real.clone();
+            record.add(&change.shown, real, *before, after, encoding);
+        }
+        record.save()
+    });
+    match result {
+        Ok(id) => {
+            let paths = changed().map(|((file, _), _)| PathBuf::from(&file.target.shown));
+            let args = arguments(request, "undo", &id, paths.collect());
+            data.undo = ard::resume::json_args(&args);
+            Some(id)
+        }
+        Err(error) => {
+            let warning = format!("'aed undo' will not work for this change: {error}");
+            data.warnings.push(warning);
+            None
+        }
+    }
+}
+
+/// Takes back an earlier change.
+fn undo(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>> {
+    let id = request.id.as_deref().unwrap_or_default();
+    let record = Record::load(id).map_err(|problem| vec![problem])?;
+    let Some(record) = record else {
+        return Err(vec![unknown_change(request, id)]);
+    };
+    let names = || {
+        record
+            .files
+            .iter()
+            .map(|file| here(&record, &file.shown, &file.real))
+    };
+    let command = || {
+        let args = arguments(request, "undo", id, names().collect());
+        ard::resume::command_line(&args).unwrap_or_default()
+    };
+    if request.files.is_empty() {
+        let message = format!("name the files that it changes back as well: {}", command());
+        return Err(vec![Problem::usage(message)]);
+    }
+    let targets = check_paths(request)?;
+    let is_named = |real: &Path| targets.iter().any(|target| target.real == real);
+    let is_recorded = |real: &Path| record.files.iter().any(|file| file.real == real);
+    if !record.files.iter().all(|file| is_named(&file.real))
+        || !targets.iter().all(|target| is_recorded(&target.real))
+    {
+        let message = format!(
+            "a change is undone as a whole, and '{id}' is one of {}: {}",
+            plural(record.files.len(), "file"),
+            command()
+        );
+        return Err(vec![Problem::usage(message)]);
+    }
+    let opened = open_all(request, targets, |real| charset_of(&record, real), true);
+    let (mut files, sources): (Vec<Opened>, Vec<Source>) = opened?;
+    data.warnings.extend(left_overs(&files));
+    let befores: Vec<Option<&[u8]>> = sources
+        .iter()
+        .map(|source| source.document.as_ref().map(Document::bytes))
+        .collect();
+    let index_of = |file: &Opened| {
+        let mut recorded = record.files.iter();
+        let index = recorded.position(|recorded| recorded.real == file.target.real);
+        index.expect("the files were compared")
+    };
+    let standings: Vec<Standing> = files
+        .iter()
+        .zip(&befores)
+        .map(|(file, now)| record.standing(index_of(file), *now))
+        .collect();
+    if standings
+        .iter()
+        .all(|standing| *standing == Standing::Undone)
+    {
+        data.warnings.push(format!("'{id}' was undone already"));
+    } else {
+        let changed = files.iter().zip(&standings);
+        let changed = changed.filter(|(_, standing)| **standing == Standing::Other);
+        let problems: Vec<Problem> = changed
+            .map(|(file, _)| {
+                let message = "was changed after that, and aed does not overwrite newer work; change it back with 'aed apply'";
+                Problem::new(Code::Changed, message).in_file(&file.target.shown)
+            })
+            .collect();
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+    }
+    let mut changes = Vec::new();
+    for ((file, source), standing) in files.iter().zip(&sources).zip(&standings) {
+        let shown = &file.target.shown;
+        let now = source.document.as_ref();
+        if *standing == Standing::Undone {
+            changes.push(Change::between(shown, now, now));
+            continue;
+        }
+        let index = index_of(file);
+        let old = record.restore(index, now.map_or(&[], Document::bytes));
+        let old = old.map_err(|problem| vec![problem.in_file(shown)])?;
+        let named = charset_of(&record, &file.target.real);
+        let old = old.map(|old| Document::new(old, named));
+        let old = old.transpose();
+        let old = old.map_err(|problem| vec![problem.in_file(shown)])?;
+        changes.push(Change::between(shown, now, old.as_ref()));
+    }
+    for (file, change) in files.iter_mut().zip(&changes) {
+        file.is_modified = change.is_changed();
+    }
+    data.added = changes.iter().map(Change::added).sum();
+    data.removed = changes.iter().map(Change::removed).sum();
+    data.files = describe_files(&files, &sources, &changes, None, true);
+    let redo = save_undo(request, &files, &befores, &changes, data);
+    let plan = Plan {
+        patches: Vec::new(),
+        done: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let start = format!("undid {id}");
+    let text = finish(
+        request, &files, &befores, &changes, &plan, data, &start, redo,
+    );
+    write_all(&files, &befores, &changes, data)?;
+    for file in &record.files {
+        for directory in file.directories.iter().rev() {
+            // Fails if there is something else in it by now.
+            let _ = std::fs::remove_dir(directory);
+        }
     }
     Ok(text)
 }
@@ -265,7 +706,7 @@ fn read_input() -> Result<String, Vec<Problem>> {
 fn open_all(
     request: &Request,
     targets: Vec<Target>,
-    encoding: Option<Charset>,
+    encoding: impl Fn(&Path) -> Option<Charset>,
     is_writing: bool,
 ) -> Result<(Vec<Opened>, Vec<Source>), Vec<Problem>> {
     let guard = Guard::new(request.root.as_deref(), request.allows_generated);
@@ -278,7 +719,7 @@ fn open_all(
     let mut problems = Vec::new();
     for index in order {
         let target = &targets[index];
-        match open(target, &guard, encoding, is_writing) {
+        match open(target, &guard, encoding(&target.real), is_writing) {
             Ok(file) => opened[index] = Some(file),
             Err(problem) => problems.push(problem.in_file(&target.shown)),
         }
@@ -398,6 +839,8 @@ fn describe_files(
         let document = source.document.as_ref();
         let status = if change.is_new {
             Status::Created
+        } else if change.is_deleted {
+            Status::Deleted
         } else if change.is_changed() {
             Status::Modified
         } else {
@@ -493,13 +936,14 @@ fn describe_edits(sources: &[Source], changes: &[Change], plan: &Plan) -> Vec<Ed
             expected: done.expected,
             hits: done.hits.iter().take(MAX_HITS).map(describe).collect(),
             total_hits: done.hits.len(),
+            indentation_adjusted: done.is_indented,
         })
         .collect()
 }
 
 fn write_all(
     files: &[Opened],
-    sources: &[Source],
+    befores: &[Option<&[u8]>],
     changes: &[Change],
     data: &mut Data,
 ) -> Result<(), Vec<Problem>> {
@@ -508,13 +952,13 @@ fn write_all(
     let mut others: Vec<(&Path, &[u8])> = Vec::new();
     let mut other_indexes = Vec::new();
     for (index, (file, change)) in files.iter().zip(changes).enumerate() {
-        let before = sources[index].document.as_ref().map(Document::bytes);
+        let before = befores[index];
         if file.is_modified {
             indexes.push(index);
             to_write.push(store::Change {
                 path: &file.target.real,
                 before,
-                after: &change.new_bytes,
+                after: (!change.is_deleted).then_some(&change.new_bytes),
             });
         } else if let Some(before) = before {
             other_indexes.push(index);
@@ -535,6 +979,9 @@ fn write_all(
     }
     if let Some(path) = data.diff_file.take() {
         let _ = std::fs::remove_file(path);
+    }
+    if let Some(id) = data.undo.take().as_deref().and_then(|args| args.get(2)) {
+        kept::remove(Kind::Undo, id);
     }
     let shown = |index: usize| files[index].target.shown.as_str();
     indexes.extend(other_indexes);
@@ -584,23 +1031,25 @@ fn write_all(
     }
 }
 
-/// Makes the text output, and the diffs of the JSON output.
+/// Makes the text output, which begins with `start`, and the diffs of the JSON
+/// output.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     request: &Request,
     files: &[Opened],
-    sources: &[Source],
+    befores: &[Option<&[u8]>],
     changes: &[Change],
     plan: &Plan,
     data: &mut Data,
+    start: &str,
+    undo: Option<String>,
 ) -> String {
     let notes: Vec<String> = files.iter().map(note).collect();
     let mut text = String::new();
     let is_cut = if request.is_json {
-        for (file, change) in data.files.iter_mut().zip(changes) {
+        for ((file, change), old) in data.files.iter_mut().zip(changes).zip(befores) {
             if change.is_changed() {
-                let source = sources.iter().find(|source| source.shown == file.path);
-                let old = source.and_then(|source| source.document.as_ref());
-                let old = old.map(Document::bytes).unwrap_or_default();
+                let old = old.unwrap_or_default();
                 let patch = String::from_utf8(change.patch(Some(old)));
                 let patch = patch
                     .unwrap_or_else(|_| String::from_utf8_lossy(&change.patch(None)).into_owned());
@@ -611,19 +1060,12 @@ fn finish(
     } else {
         let body = report::body(changes, &notes, request.max_chars);
         let count = changes.iter().filter(|change| change.is_changed()).count();
-        let edits = plural(plan.done.len(), "edit");
-        let verb = match request.command {
-            Command::Diff => "would apply",
-            _ => "applied",
-        };
+        let undo = undo.map_or(String::new(), |id| format!(" (undo: {id})"));
         let _ = match count {
-            0 => writeln!(
-                text,
-                "{verb} {edits}, but the new text is the same as the old"
-            ),
+            0 => writeln!(text, "{start}, but the new text is the same as the old"),
             count => writeln!(
                 text,
-                "{verb} {edits} in {}, +{} -{}",
+                "{start} in {}, +{} -{}{undo}",
                 plural(count, "file"),
                 data.added,
                 data.removed
@@ -642,21 +1084,28 @@ fn finish(
                 }
             }
         }
+        let indented = plan.done.iter().filter(|done| done.is_indented);
+        for done in indented {
+            let what = match done.keyword {
+                "symbol" => "the new code was moved to the indentation of the old one",
+                _ => {
+                    "only the indentation of the old text was different; the new text got that of the file"
+                }
+            };
+            let _ = writeln!(text, "edit {}: {what}", done.index);
+        }
         body.is_cut
     };
     if is_cut {
         let all = changes
             .iter()
-            .zip(sources)
+            .zip(befores)
             .filter(|(change, _)| change.is_changed());
         let patches: Vec<u8> = all
-            .flat_map(|(change, source)| {
-                let old = source.document.as_ref().map(Document::bytes);
-                change.patch(Some(old.unwrap_or_default()))
-            })
+            .flat_map(|(change, old)| change.patch(Some(old.unwrap_or_default())))
             .collect();
-        match report::save_patch(&patches) {
-            Ok(path) => {
+        match kept::save(Kind::Diff, &patches) {
+            Ok((_, path)) => {
                 let _ = writeln!(text, "full diff: {}", path.display());
                 data.diff_file = Some(path.display().to_string());
             }
