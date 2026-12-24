@@ -7,7 +7,8 @@ pub struct Head {
 }
 
 /// Whether each line is part of a comment. Empty lines count as such.
-fn comments(lines: &[String]) -> Vec<bool> {
+/// `has_hashes` says that a comment starts with `#` in this language.
+fn comments(lines: &[String], has_hashes: bool) -> Vec<bool> {
     let mut is_open = false;
     // Brackets of an attribute that goes over several lines.
     let mut depth = 0_isize;
@@ -19,7 +20,7 @@ fn comments(lines: &[String]) -> Vec<bool> {
                 && (text.is_empty()
                     || is_start
                     || text.starts_with("//")
-                    || (text.starts_with('#') && !text.starts_with("#["))));
+                    || (has_hashes && text.starts_with('#'))));
         if is_open || (is_start && is_comment) {
             is_open = !text.contains("*/");
         }
@@ -33,8 +34,10 @@ fn comments(lines: &[String]) -> Vec<bool> {
 }
 
 impl Head {
-    pub fn of(lines: &[String]) -> Self {
-        let lines = comments(lines).into_iter().zip(lines.iter().cloned());
+    pub fn of(lines: &[String], has_hashes: bool) -> Self {
+        let lines = comments(lines, has_hashes)
+            .into_iter()
+            .zip(lines.iter().cloned());
         Self {
             lines: lines.collect(),
         }
@@ -42,8 +45,8 @@ impl Head {
 
     /// Takes the comment that ends these lines, if it has no empty line below
     /// it, and puts it on top.
-    pub fn take_comment(&mut self, above: &mut Vec<String>) {
-        let is_comment = comments(above);
+    pub fn take_comment(&mut self, above: &mut Vec<String>, has_hashes: bool) {
+        let is_comment = comments(above, has_hashes);
         let count = above
             .iter()
             .zip(is_comment)
@@ -107,12 +110,25 @@ mod tests {
                 "/** a\n * @b\n */\n@Test",
             ),
         ] {
-            let found = Head::of(&lines(old)).replaced_by(Head::of(&lines(new)), true);
+            let has_hashes = old.starts_with("# ");
+            let of = |text: &str| Head::of(&lines(text), has_hashes);
+            let found = of(old).replaced_by(of(new), true);
             assert_eq!(found.join("\n"), expected, "{old:?} {new:?}");
         }
-        let mut above = lines("use a;\n// b\n// c");
-        let mut head = Head::default();
-        head.take_comment(&mut above);
-        assert_eq!((above, head.lines.len()), (lines("use a;"), 2));
+        for (text, has_hashes, left, taken) in [
+            ("use a;\n// b\n// c", false, "use a;", 2),
+            ("import a\n# b", true, "import a", 1),
+            (
+                "#include <a>\n#define B",
+                false,
+                "#include <a>\n#define B",
+                0,
+            ),
+        ] {
+            let mut above = lines(text);
+            let mut head = Head::default();
+            head.take_comment(&mut above, has_hashes);
+            assert_eq!((above, head.lines.len()), (lines(left), taken));
+        }
     }
 }

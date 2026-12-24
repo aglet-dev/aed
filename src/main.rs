@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -88,8 +89,8 @@ enum Subcommand {
     },
     /// Replace one short text
     #[command(after_help = "\
-        OLD has to be there exactly once, in all files together. If OLD or NEW starts with\n\
-        '-', put '--' before it. For text with single quotes, use 'aed apply'.")]
+        OLD has to be there exactly once, in all files together. If OLD or NEW is the name of\n\
+        an option, put '--' before it. For text with single quotes, use 'aed apply'.")]
     Replace {
         /// Text to replace
         old: String,
@@ -114,7 +115,15 @@ enum Subcommand {
 }
 
 fn main() -> ExitCode {
-    let response = match Cli::try_parse() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let parsed = Cli::try_parse_from(&args).or_else(|error| match marked_texts(&args) {
+        // Such as `aed replace '- a' '- b' FILE`.
+        Some(args) if error.kind() == ErrorKind::UnknownArgument => {
+            Cli::try_parse_from(args).map_err(|_| error)
+        }
+        _ => Err(error),
+    });
+    let response = match parsed {
         Ok(cli) => match request(cli) {
             Ok(request) => run::run(&request),
             Err((problem, is_json)) => refused(&problem, is_json),
@@ -144,6 +153,41 @@ fn main() -> ExitCode {
     let _ = io::stdout().write_all(response.out.as_bytes());
     let _ = io::stderr().write_all(response.error.as_bytes());
     ExitCode::from(response.exit)
+}
+
+/// Puts `--` before the texts of `aed replace`, if one of them starts with a
+/// dash. `None` if that is not clear.
+fn marked_texts(args: &[OsString]) -> Option<Vec<OsString>> {
+    const WITH_VALUE: [&str; 5] = ["--count", "--file", "--root", "--encoding", "--max-chars"];
+    const WITHOUT: [&str; 5] = ["--all", "--regex", "-E", "--json", "--allow-generated"];
+    let start = args.iter().position(|arg| arg == "replace")? + 1;
+    let (mut before, mut texts) = (args[..start].to_vec(), Vec::new());
+    let mut has_file = false;
+    let mut rest = args[start..].iter();
+    while let Some(arg) = rest.next() {
+        let text = arg.to_string_lossy();
+        let name = text.split_once('=').map(|(name, _)| name);
+        if text == "--" {
+            return None;
+        } else if WITH_VALUE.contains(&&*text) {
+            has_file |= text == "--file";
+            before.extend([arg.clone(), rest.next()?.clone()]);
+        } else if WITHOUT.contains(&&*text) || name.is_some_and(|name| WITH_VALUE.contains(&name)) {
+            has_file |= name == Some("--file");
+            before.push(arg.clone());
+        } else {
+            texts.push(arg.clone());
+        }
+    }
+    // A mistyped option would move all others by one, and then the new text
+    // counts as a file.
+    let files = texts.get(2..)?;
+    if (files.is_empty() && !has_file) || !files.iter().all(|file| Path::new(file).exists()) {
+        return None;
+    }
+    before.push("--".into());
+    before.extend(texts);
+    Some(before)
 }
 
 /// A mistake in the arguments.

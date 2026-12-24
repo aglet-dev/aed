@@ -1084,6 +1084,12 @@ fn read_lines(text: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// How many lines an argument such as `42-97` means.
+pub fn count_lines(argument: &str) -> Option<usize> {
+    let (start, end) = read_lines(argument.trim())?;
+    end.checked_sub(start)
+}
+
 fn check_lines((start, end): (usize, usize), text: &str) -> Result<(usize, usize), String> {
     if start == 0 || end < start {
         return Err(format!(

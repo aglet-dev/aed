@@ -84,11 +84,13 @@ pub fn save(kind: Kind, content: &[u8]) -> io::Result<(String, PathBuf)> {
     Err(io::Error::other("no name is free"))
 }
 
-/// Puts other content in place of what an id stands for.
+/// Puts other content in place of what an id stands for, or stood for.
 pub fn update(kind: Kind, id: &str, content: &[u8]) -> io::Result<()> {
     let path = private_directory()?.join(format!("{id}.{}", kind.ending()));
     let mut options = fs::OpenOptions::new();
-    options.write(true).truncate(true);
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)?.write_all(content)
 }
 
@@ -110,9 +112,13 @@ pub fn load(kind: Kind, id: &str) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-pub fn remove(kind: Kind, id: &str) {
-    if let Ok(directory) = private_directory() {
-        let _ = fs::remove_file(directory.join(format!("{id}.{}", kind.ending())));
+/// Says whether it was still there. Of several programs, one is told so.
+pub fn remove(kind: Kind, id: &str) -> io::Result<bool> {
+    let path = private_directory()?.join(format!("{id}.{}", kind.ending()));
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

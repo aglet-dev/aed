@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::batch::Batch;
 use crate::change::Change;
 use crate::document::{Charset, Document, LineEnding, MAX_BYTES};
-use crate::guard::{Guard, Target, plain};
+use crate::guard::{Guard, Target, marked_line, plain};
 use crate::kept::{self, Kind};
 use crate::plan::{self, Done, Plan, Source, plural};
 use crate::problem::{Code, Exit, Problem, exit_of};
@@ -41,7 +41,7 @@ impl Command {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Request {
     pub command: Command,
     /// For `retry` and `undo`: what the earlier command has printed.
@@ -73,6 +73,8 @@ struct Opened {
     _lock: Option<Locked>,
 }
 
+const MADE_MEANWHILE: &str = "another 'aed retry' has made these edits meanwhile";
+
 /// Edits for which a hint shows how to correct them.
 const MAX_TEMPLATES: usize = 5;
 
@@ -85,6 +87,9 @@ struct Work {
     id: Option<String>,
     /// The kept batch is to stay as it is, since the corrections have mistakes.
     is_unchanged: bool,
+    /// The kept batch is gone from the disk, so that no other program makes the
+    /// same edits.
+    is_taken: bool,
 }
 
 pub fn run(request: &Request) -> Response {
@@ -96,9 +101,6 @@ pub fn run(request: &Request) -> Response {
     };
     match result {
         Ok(text) => {
-            if let Some(id) = &work.id {
-                kept::remove(Kind::Batch, id);
-            }
             let out = if request.is_json {
                 report::success_json(request.command.name(), &data) + "\n"
             } else {
@@ -139,6 +141,12 @@ fn keep(request: &Request, data: &mut Data, work: Work) -> String {
         || batch.targets().any(is_barred_path)
     {
         return String::new();
+    }
+    if let Some(id) = &work.id
+        && !work.is_taken
+        && matches!(kept::load(Kind::Batch, id), Ok(None))
+    {
+        return MADE_MEANWHILE.to_owned() + "\n";
     }
     let undeclared = |problem: &&Problem| problem.code == Code::UndeclaredFile;
     if !work.is_unchanged {
@@ -346,10 +354,32 @@ fn carry_out(request: &Request, data: &mut Data, work: &mut Work) -> Result<Stri
     let text = finish(
         request, &files, &befores, &changes, &plan, data, &start, undo,
     );
+    if let Some(id) = &work.id {
+        match kept::remove(Kind::Batch, id) {
+            Ok(true) => work.is_taken = true,
+            Ok(false) => {
+                work.batch = None;
+                forget_undo(data);
+                return Err(vec![Problem::new(Code::Changed, MADE_MEANWHILE)]);
+            }
+            Err(error) => {
+                forget_undo(data);
+                let message = format!("the kept edits cannot be removed: {error}");
+                return Err(vec![Problem::new(Code::Io, message)]);
+            }
+        }
+    }
     if is_writing {
         write_all(&files, &befores, &changes, data)?;
     }
     Ok(text)
+}
+
+/// Removes what takes a change back that is not made.
+fn forget_undo(data: &mut Data) {
+    if let Some(id) = data.undo.take().as_deref().and_then(|args| args.get(2)) {
+        let _ = kept::remove(Kind::Undo, id);
+    }
 }
 
 /// The path of a recorded file, as it is named from here.
@@ -516,7 +546,12 @@ fn save_undo(
     match result {
         Ok(id) => {
             let paths = changed().map(|((file, _), _)| PathBuf::from(&file.target.shown));
-            let args = arguments(request, "undo", &id, paths.collect());
+            let mut args = arguments(request, "undo", &id, paths.collect());
+            // Then the files count as generated from now on.
+            let is_marked = changed().any(|(_, change)| marked_line(&change.new_text).is_some());
+            if is_marked && !request.allows_generated {
+                args.push("--allow-generated".into());
+            }
             data.undo = ard::resume::json_args(&args);
             Some(id)
         }
@@ -632,6 +667,8 @@ fn undo(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>> {
         request, &files, &befores, &changes, &plan, data, &start, redo,
     );
     write_all(&files, &befores, &changes, data)?;
+    // While a deleted file is open, Windows still has it in its directory.
+    drop(files);
     for file in &record.files {
         for directory in file.directories.iter().rev() {
             // Fails if there is something else in it by now.
@@ -702,6 +739,16 @@ fn root_hint(request: &Request, guard: &Guard) -> String {
     let common = plain(&common);
     if common.parent().is_none() {
         return "; to allow another directory, add '--root DIR'".to_owned();
+    }
+    if let Some(id) = &request.id {
+        let mut request = request.clone();
+        request.root = Some(common);
+        let args = arguments(&request, request.command.name(), id, request.files.clone());
+        let command = ard::resume::command_line(&args);
+        return command.map_or(String::new(), |command| match request.command {
+            Command::Retry => format!("; to allow it: {command} <<'AED'"),
+            _ => format!("; to allow it: {command}"),
+        });
     }
     let mut args: Vec<std::ffi::OsString> = vec!["aed".into(), request.command.name().into()];
     args.extend(["--root".into(), common.into()]);
@@ -1030,9 +1077,7 @@ fn write_all(
     if let Some(path) = data.diff_file.take() {
         let _ = std::fs::remove_file(path);
     }
-    if let Some(id) = data.undo.take().as_deref().and_then(|args| args.get(2)) {
-        kept::remove(Kind::Undo, id);
-    }
+    forget_undo(data);
     let shown = |index: usize| files[index].target.shown.as_str();
     indexes.extend(other_indexes);
     match failure {

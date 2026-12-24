@@ -742,7 +742,11 @@ fn hints_for_text_that_is_not_found() {
 
 #[test]
 fn replace_on_the_command_line() {
-    let workspace = Workspace::with(&[(A, b"k(1) k(2)\n"), ("b.txt", b"-k\n")]);
+    let workspace = Workspace::with(&[
+        (A, b"k(1) k(2)\n"),
+        ("b.txt", b"-k\n"),
+        ("spaces.txt", b"a b\n   \nc \n"),
+    ]);
     let run = |args: &[&str]| workspace.run(args, "").exit;
     assert_eq!(run(&["replace", "k", "j", A]), 3);
     assert_eq!(run(&["replace", "--count", "3", "k", "j", A, "b.txt"]), 0);
@@ -751,6 +755,14 @@ fn replace_on_the_command_line() {
     assert_eq!(workspace.text(A), "1 2\n");
     assert_eq!(run(&["replace", "--", "-j", "-l", "b.txt"]), 0);
     assert_eq!(workspace.text("b.txt"), "-l\n");
+    // Without it, if all else is clear.
+    assert_eq!(run(&["replace", "-l", "- j", "b.txt"]), 0);
+    assert_eq!(run(&["replace", "- j", "--all", "-j k", "b.txt"]), 0);
+    assert_eq!(run(&["replace", "--al", "-j", "-l", "b.txt"]), 2);
+    assert_eq!(run(&["replace", "-j k", "-l", "--file", "b.txt"]), 0);
+    // Only spaces.
+    assert_eq!(run(&["replace", "--all", " ", "", "spaces.txt"]), 0);
+    assert_eq!(workspace.text("spaces.txt"), "ab\n\nc\n");
     assert_eq!(run(&["replace", " 2", "", A]), 0);
     assert_eq!(workspace.text(A), "1\n");
     assert_eq!(run(&["replace", "", "x", A]), 2);

@@ -189,7 +189,7 @@ one are its text.
   Without the first `/`, it can start anywhere.
 
 `aed replace 'old' 'new' FILE...` is short for one replacement, with `--count N`, `--all`
-or `-E` for a regular expression. `aed diff` takes the input of `aed apply` and shows the
+or `-E` for a regular expression. The texts can start with a dash. `aed diff` takes the input of `aed apply` and shows the
 result without writing it.
 
 | Option | Meaning |
@@ -227,7 +227,7 @@ edit 1: only the indentation of the old text was different; the new text got tha
 
 This does not happen if the lines are not nested in the same way, if the edit is about
 nothing but the indentation, or if it is not clear where new lines would belong, as with a
-mixture of tabs and spaces. It does not happen for `regex`, nor with a number or `all`.
+mixture of tabs and spaces, other steps than in the file, or strings of several lines. It does not happen for `regex`, nor with a number or `all`.
 
 A single line without its indentation is found as a part of that line, so nothing is moved. If
 new lines then end up further left than it, there is a warning.
@@ -265,7 +265,7 @@ edit 1 (input line 1) replace: src/limits.rs: not found; closest: lines 12-13; f
   12 |     pub fn admits(&self, lines: usize) -> bool {
   13 |         lines <= self.lines
 edit 2 (input line 6) replace: src/limits.rs: expected 1 match, found 5: lines 4 (Limits), 9 (Limits::new), 12 (Limits::admits), 13 (Limits::admits); add lines around it, look only in a part with 'in NAME' or 'in 40-80', or change all with 'all'
-both edits are kept; correct only edits 1 and 2, and leave out what stays, such as '@@ with' and its text:
+both edits are kept; correct only edits 1 and 2, and leave out what is right already, such as '@@ with' and its text:
 aed retry k3f9m src/limits.rs <<'AED'
 @@ edit 1
 @@ replace
@@ -296,6 +296,9 @@ AED
 - An edit after `@@ edit 1` takes the place of edit 1. What it leaves out stays as it was:
   here the new text of both, and the old text of the second one. That holds for the place as
   well, such as `in Reader::open`; `in *` takes it away. `@@ with` alone gives another new text.
+- Lines that you add around the old text, to make it the only one of its kind, stay in the file:
+  they go around the new text as well. If a line could be lost for another reason, the new text
+  has to be given again, and the message says so.
 - If only one edit did not fit, `@@ edit` can be left out.
 - `@@ drop 2` leaves out edit 2. `@@ edit 3` adds one if there was no edit 3.
 - Without any input, as with `</dev/null`, all edits are tried again as they are, such as with

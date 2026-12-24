@@ -211,6 +211,42 @@ fn a_correction_stays_in_its_place() {
     );
 }
 
+/// The advice for a text that is there twice is to add the lines around it.
+#[test]
+fn lines_around_the_old_text_are_not_deleted() {
+    let workspace = Workspace::with(&[("a.py", b"a\nx = 1\nb\nx = 1\nc\n")]);
+    let failed = workspace.apply(&["a.py"], "@@ replace\nx = 1\n@@ with\nx = 2\n");
+    assert_eq!(failed.exit, 3);
+    let done = retry(&workspace, &failed, "@@ edit 1\n@@ replace\nb\nx = 1\n");
+    assert_eq!(done.exit, 0, "{}", done.text());
+    assert_eq!(workspace.text("a.py"), "a\nx = 1\nb\nx = 2\nc\n");
+    // With `delete` there is no other text, so all that is given goes.
+    let failed = workspace.apply(&["a.py"], "@@ delete\n = \n");
+    let done = retry(&workspace, &failed, "@@ edit 1\n@@ delete\nb\nx = 2\n");
+    assert_eq!(done.exit, 0, "{}", done.text());
+    assert_eq!(workspace.text("a.py"), "a\nx = 1\nc\n");
+}
+
+/// Two programs can have the same command.
+#[test]
+fn kept_edits_are_made_once() {
+    let workspace = Workspace::with(&[("a.txt", b"one\n")]);
+    let failed = workspace.apply(
+        &["a.txt"],
+        "@@ append\ntwo\n@@ replace\nnowhere\n@@ with\nx\n",
+    );
+    let args = workspace.retry_args(&failed);
+    let outputs: Vec<Output> = std::thread::scope(|scope| {
+        let run = || workspace.run(&args, "@@ drop 2\n");
+        let running: Vec<_> = (0..6).map(|_| scope.spawn(run)).collect();
+        let outputs = running.into_iter().map(|one| one.join().unwrap());
+        outputs.collect()
+    });
+    let done = outputs.iter().filter(|output| output.exit == 0).count();
+    assert_eq!(done, 1, "{outputs:?}");
+    assert_eq!(workspace.text("a.txt"), "one\ntwo\n");
+}
+
 #[test]
 fn a_mistake_in_the_input_costs_only_that_edit() {
     let workspace = limits();
@@ -924,6 +960,45 @@ fn nothing_above_a_function_is_lost() {
             "applied",
         );
     }
+    // Of several signatures, the line says which.
+    check_in(
+        "a.ts",
+        "function o(a: string): string;\nfunction o(a: number): number;\nfunction o(a: any) {\n  return a;\n}\n",
+        "@@ symbol o@2\nfunction o(a: bigint): bigint;\n",
+        "function o(a: string): string;\nfunction o(a: bigint): bigint;\nfunction o(a: any) {\n  return a;\n}\n",
+        "applied",
+    );
+    // The arguments behind it are part of it.
+    check_in(
+        "a.js",
+        "const f = debounce(() => {\n  a();\n}, 100);\n",
+        "@@ symbol f\nconst f = debounce(() => {\n  b();\n}, 200);\n",
+        "const f = debounce(() => {\n  b();\n}, 200);\n",
+        "applied",
+    );
+    // Spaces in a file that goes by tabs, and a comment in both.
+    check_in(
+        "a.go",
+        "package a\n\nfunc a() {\n\tb()\n}\n",
+        "@@ symbol a\nfunc a() {\n    if b {\n        c()\n    }\n}\n",
+        "package a\n\nfunc a() {\n\tif b {\n\t\tc()\n\t}\n}\n",
+        "applied",
+    );
+    check_in(
+        "A.java",
+        "class A {\n\tvoid a() {\n\t}\n}\n",
+        "@@ symbol a\n/**\n * New.\n */\nvoid a() {\n\tb();\n}\n",
+        "class A {\n\t/**\n\t * New.\n\t */\n\tvoid a() {\n\t\tb();\n\t}\n}\n",
+        "applied",
+    );
+    // This is no comment in C.
+    check_in(
+        "a.c",
+        "// Old.\nint a() {\n  return 1;\n}\n",
+        "@@ symbol a\n#include <b.h>\nint a() {\n  return 2;\n}\n",
+        "#include <b.h>\n// Old.\nint a() {\n  return 2;\n}\n",
+        "applied",
+    );
     check_in(
         "a.ts",
         "export function a() {}\n",
@@ -970,6 +1045,27 @@ fn code_that_cannot_take_the_place() {
             "o",
             "function o(a: string): string;\nfunction o(a: any) {\n  return b;\n}",
             "is declared at line 1 as well",
+        ),
+        (
+            "a.ts",
+            "class A {\n  m() {\n    return 1;\n  }\n}\n",
+            "A.m",
+            "class A {\n  m() {\n    return 2;\n  }\n}",
+            "without the type around it",
+        ),
+        (
+            "a.js",
+            "function h() {\n  return 1;\n} init();\n",
+            "h",
+            "function h() {\n  return 2;\n}",
+            "shares its last line with 'init();'",
+        ),
+        (
+            "a.js",
+            "class A {\n  m() {\n    return 1; } }\n",
+            "A.m",
+            "m() {\n  return 2;\n}",
+            "shares a line with 'A'",
         ),
         (
             "a.py",
@@ -1287,6 +1383,51 @@ fn undo_names_all_its_files() {
     assert_eq!(undone.exit, 0, "{}", undone.text());
     let output = workspace.run(&["diff", "c.txt"], "@@ append\nx\n");
     assert!(!output.out.contains("undo"), "{}", output.out);
+}
+
+#[test]
+fn the_commands_for_another_directory_are_whole() {
+    let workspace = Workspace::with(&[("a/x.txt", b"one\n"), ("b/y.txt", b"one\n")]);
+    let here = workspace.path("b");
+    let run = |args: &[&str]| {
+        let mut command = workspace.command();
+        let output = command.current_dir(&here).args(args).output().unwrap();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let done = workspace.apply(&["a/x.txt"], "@@ append\ntwo\n");
+    let id = workspace.undo_id(&done);
+    let error = run(&["undo", &id, "../a/x.txt"]);
+    assert!(
+        error.contains(&format!("to allow it: aed undo {id} ../a/x.txt --root ")),
+        "{error}"
+    );
+    assert!(!error.contains("<<"), "{error}");
+    let error = run(&["retry", "k3f9m", "../a/x.txt"]);
+    assert!(
+        error.contains("to allow it: aed retry k3f9m ../a/x.txt --root "),
+        "{error}"
+    );
+}
+
+/// The new text says that the file is generated. The command to undo has to
+/// work all the same.
+#[test]
+fn a_generated_file_can_be_undone() {
+    let workspace = Workspace::with(&[("a.txt", b"one\n")]);
+    let mark = concat!("@", "generated");
+    let input = format!("@@ before\none\n@@ insert\n// {mark}\n");
+    let output = workspace.run(&["apply", "a.txt", "--json"], &input);
+    let output = output.json();
+    let args = output["data"]["undo"].as_array().unwrap();
+    let args: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(args.last(), Some(&"--allow-generated"));
+    let undone = workspace.run(&args, "");
+    assert_eq!(undone.exit, 0, "{}", undone.text());
+    assert_eq!(workspace.text("a.txt"), "one\n");
 }
 
 #[test]

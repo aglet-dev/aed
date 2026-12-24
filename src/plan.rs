@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
 
+use ard::language::Language;
 use ard::search::grep_syntax;
 use ard::symbol::{self, Name};
 use ard::syntax::{self, Kind, Parsed, Symbol};
@@ -262,7 +263,6 @@ fn join(body: &Body) -> String {
 /// Where the text is, overlapping places included.
 fn places(text: &str, wanted: &Body, within: Range<usize>) -> Vec<Range<usize>> {
     let joined = join(wanted);
-    let first = joined.chars().next().map_or(1, char::len_utf8);
     // An empty line at either end is a whole empty line, not the end of any
     // line.
     let starts_empty = wanted.len() > 1 && wanted[0].is_empty();
@@ -280,7 +280,7 @@ fn places(text: &str, wanted: &Body, within: Range<usize>) -> Vec<Range<usize>> 
         if fits {
             found.push(start..end);
         }
-        at = start + first;
+        at = start + text[start..].chars().next().map_or(1, char::len_utf8);
     }
     found
 }
@@ -385,6 +385,25 @@ fn keep_end(old: &str, new: &mut String) {
         new.truncate(new.trim_end().len());
         new.push_str(more);
     }
+}
+
+/// What the last line of some code has after its last `}`.
+fn after_bracket(line: &str) -> Option<&str> {
+    let (_, after) = line.rsplit_once('}')?;
+    Some(after.trim())
+}
+
+/// Other code in the last line of a function, after its `}`.
+fn code_after(line: &str) -> Option<&str> {
+    let after = after_bracket(line)?;
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let next = after.trim_start_matches([',', ';']).trim_start();
+    // The end of a call that the function is an argument of, or its type.
+    let is_part = after.matches(')').count() > after.matches('(').count()
+        || ["as ", "satisfies "]
+            .iter()
+            .any(|word| after.starts_with(word));
+    (next.starts_with(is_word) && !is_part).then_some(after)
 }
 
 /// Whether the text is a whole line that was given without its indentation, or
@@ -814,7 +833,7 @@ impl<'a> Planner<'a> {
             let is_line = search.text.len() == 1
                 && !matches!(op, Op::Regex(..))
                 && is_cut_off(document, &range);
-            if is_line && !is_insertion && new.is_empty() {
+            if is_line && !is_insertion && new.is_empty() && !search.text[0].trim().is_empty() {
                 range.start = document.line_start(range.start);
             } else if is_line && !is_warned {
                 // These go in as they are, since they can be meant so.
@@ -1524,10 +1543,19 @@ impl<'a> Planner<'a> {
                 && other.signature_range != symbol.signature_range
                 && other.start <= symbol.end
                 && other.end >= symbol.start;
-            is_beside || (other.depth < symbol.depth && other.start == symbol.start)
+            // The bracket at the end can be that of the type.
+            let has_more = || {
+                let count = |sign| text[lines.clone()].matches(sign).count();
+                count('}') > count('{')
+            };
+            is_beside
+                || (other.depth < symbol.depth
+                    && (other.start == symbol.start || (other.end == symbol.end && has_more())))
         };
         let parsed = self.sources[source].parsed();
-        let symbols = &parsed.expect("the symbol was found").symbols;
+        let parsed = parsed.expect("the symbol was found");
+        let has_hashes = matches!(parsed.language, Language::Python | Language::Ruby);
+        let symbols = &parsed.symbols;
         let mut listed = symbols.iter().filter(|other| other.kind != Kind::Block);
         if let Some(other) = listed.find(is_apart) {
             let message = format!(
@@ -1538,7 +1566,7 @@ impl<'a> Planner<'a> {
         }
         // To where the old code stands.
         let own_line = document.line(document.line_of(signature));
-        let Some(fit) = Fit::of_code(&new, own_line) else {
+        let Some(fit) = Fit::of_code(&new, own_line, text) else {
             let message = "the new code is indented with other characters than the old one";
             return self.fail(source, Problem::usage(message));
         };
@@ -1548,7 +1576,18 @@ impl<'a> Planner<'a> {
         };
         new = moved;
         if let Some(last) = new.last_mut() {
-            keep_end(document.line(symbol.end), last);
+            let old = document.line(symbol.end);
+            keep_end(old, last);
+            if !has_hashes
+                && let Some(more) = code_after(old)
+                && after_bracket(last) != after_bracket(old)
+            {
+                let message = format!(
+                    "'{name}' shares its last line with '{}', which would be lost; use '@@ replace'",
+                    quoted(more)
+                );
+                return self.fail(source, Problem::usage(message));
+            }
         }
         // How the new code reads in its place.
         let whole = Patch {
@@ -1577,11 +1616,15 @@ impl<'a> Planner<'a> {
         let declared = symbols.iter().find(|other| {
             other.is_declaration && other.name == symbol.name && other.start != symbol.start
         });
-        if let Some(other) = declared.filter(|_| same.iter().any(|one| one.is_declaration)) {
+        // One of them can be meant if the line says so.
+        let is_one = line.is_some() && same.len() == 1;
+        if let Some(other) =
+            declared.filter(|_| !is_one && same.iter().any(|one| one.is_declaration))
+        {
+            let at = document.line_of(signature);
             let message = format!(
-                "'{name}' is declared at line {} as well, and only the one at line {} would be replaced; give that one alone, or use '@@ block' for all of them",
+                "'{name}' is declared at line {} as well, and only the one at line {at} would be replaced; give that one alone, as in '@@ symbol {name}@{at}', or use '@@ block' for all of them",
                 other.start,
-                document.line_of(signature)
             );
             return self.fail(source, Problem::usage(message));
         }
@@ -1601,6 +1644,26 @@ impl<'a> Planner<'a> {
                 return self.fail(source, Problem::usage(message));
             }
         };
+        // A parser can find a method in a type that is within the same type, or
+        // that is not closed.
+        let mut around = parsed.iter().flat_map(|parsed| &parsed.symbols);
+        let is_wrapped = around.any(|other| {
+            other.kind != Kind::Block
+                && other.depth < found.depth
+                && is_inside(other)
+                && other.start <= found.start
+                && other.end >= found.end
+        });
+        let is_open = {
+            let above = new[..found.start - symbol.start].join("\n");
+            above.matches('{').count() != above.matches('}').count()
+        };
+        if is_wrapped || is_open {
+            let message = format!(
+                "the new code has something around '{name}': give only the function or type itself, without the type around it"
+            );
+            return self.fail(source, Problem::usage(message));
+        }
         // Comments and attributes stay with the function, and not with what
         // the new code has above it.
         let starts = |text: &str| -> Vec<usize> {
@@ -1610,8 +1673,11 @@ impl<'a> Planner<'a> {
         let line_in_result = |at: usize| starts(&result).partition_point(|start| *start <= at);
         let signature_line = line_in_result(found.signature_range.start);
         let mut above = new[..found.start - symbol.start].to_vec();
-        let mut head = Head::of(&new[found.start - symbol.start..signature_line - symbol.start]);
-        head.take_comment(&mut above);
+        let mut head = Head::of(
+            &new[found.start - symbol.start..signature_line - symbol.start],
+            has_hashes,
+        );
+        head.take_comment(&mut above, has_hashes);
         let mut rest = new[signature_line - symbol.start..].to_vec();
         let old_line = document.line_of(signature);
         let old_head: Body = (symbol.start..old_line)
@@ -1620,7 +1686,17 @@ impl<'a> Planner<'a> {
         // Attributes in the line of the signature itself.
         let own = own_line[..signature - document.line_start(signature)].trim_start();
         let given = result[..found.signature_range.start].rsplit('\n').next();
-        let has_own = given.is_some_and(|given| !given.trim().is_empty());
+        let given = given.unwrap_or_default().trim();
+        let has_own = !given.is_empty();
+        let is_attribute = own.is_empty() || own.starts_with(['@', '[']) || own.starts_with("#[");
+        if !is_attribute && own.trim() != given && (!has_own || own.contains([',', ';', '=', '}']))
+        {
+            let message = format!(
+                "'{name}' shares its first line with '{}', which would be lost; use '@@ replace'",
+                quoted(own.trim())
+            );
+            return self.fail(source, Problem::usage(message));
+        }
         let keeps_attributes = !has_own;
         if !own.is_empty() && !has_own && !head.has_attributes() {
             let indent = rest[0].len() - rest[0].trim_start().len();
@@ -1634,7 +1710,7 @@ impl<'a> Planner<'a> {
                 "edit {edit}: '{name}' had an 'export' before it, and the new code has none"
             ));
         }
-        let head = Head::of(&old_head).replaced_by(head, keeps_attributes);
+        let head = Head::of(&old_head, has_hashes).replaced_by(head, keeps_attributes);
         let new: Body = above.into_iter().chain(head).chain(rest).collect();
         self.add(source, lines.clone(), put(document, &lines, &new, edit));
         self.done

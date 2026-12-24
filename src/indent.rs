@@ -49,6 +49,22 @@ pub struct Fit {
     /// Spaces of one step in the file, if a line that goes deeper has to be
     /// checked against it.
     step: Option<usize>,
+    /// What the file is indented with, if it is only spaces or only tabs.
+    sign: Option<char>,
+}
+
+/// The character that all indentation of a text is made of.
+fn sign_of(text: &str) -> Option<char> {
+    let mut lines = text.lines().map(split);
+    // The second character of ` * ` in a comment is no indentation.
+    let of = |(indent, rest): (&str, &str)| match (indent, rest) {
+        ("" | " ", _) | (_, "") => None,
+        (indent, _) => indent.chars().next(),
+    };
+    let first = lines.clone().find_map(of)?;
+    lines
+        .all(|line| of(line).is_none_or(|sign| sign == first))
+        .then_some(first)
 }
 
 fn only(text: &str, c: char) -> bool {
@@ -140,18 +156,26 @@ pub fn fit<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a String)>, text: &st
     let rule = rule.cloned();
     // Lines at two depths say how deep a step is.
     let step = step.filter(|_| seen.len() == 1);
-    Some(Fit { rule, seen, step })
+    let sign = sign_of(text);
+    Some(Fit {
+        rule,
+        seen,
+        step,
+        sign,
+    })
 }
 
 impl Fit {
-    /// From where some code is given to the depth of a line in the file.
-    pub fn of_code(code: &[String], there: &str) -> Option<Self> {
+    /// From where some code is given to the depth of a line in the file, which
+    /// is `text`.
+    pub fn of_code(code: &[String], there: &str, text: &str) -> Option<Self> {
         let (given, there) = (split(code.first()?).0, split(there).0);
+        let sign = sign_of(text);
         // Spaces in a file that goes by tabs.
         let step = step_of(&code.join("\n"));
         if let Some(step) = step
             && given.is_empty()
-            && !there.is_empty()
+            && (sign == Some('\t') || !there.is_empty())
             && only(there, '\t')
             && code.iter().all(|line| only(split(line).0, ' '))
         {
@@ -163,6 +187,7 @@ impl Fit {
                 }),
                 seen: vec![(String::new(), there.to_owned())],
                 step: None,
+                sign,
             });
         }
         let rule = if let Some(more) = there.strip_suffix(given) {
@@ -174,12 +199,13 @@ impl Fit {
             rule: Some(rule),
             seen: vec![(given.to_owned(), there.to_owned())],
             step: None,
+            sign,
         })
     }
 
     pub fn is_same(&self) -> bool {
         let mut seen = self.seen.iter();
-        seen.all(|(given, there)| given == there)
+        seen.all(|(given, there)| given == there) && !matches!(self.rule, Some(Rule::Steps { .. }))
     }
 
     fn line(&self, line: &str) -> Option<String> {
@@ -187,11 +213,25 @@ impl Fit {
         if rest.is_empty() {
             return Some(line.to_owned());
         }
+        if let Some(new) = self.moved(indent) {
+            return Some(new + rest);
+        }
+        // The other lines of a comment that starts with `/*` stand one space
+        // further in.
+        let indent = indent.strip_suffix(' ').filter(|_| rest.starts_with('*'))?;
+        Some(format!("{} {rest}", self.moved(indent)?))
+    }
+
+    /// The indentation for the file.
+    fn moved(&self, indent: &str) -> Option<String> {
         let mut seen = self.seen.iter();
         if let Some((_, there)) = seen.find(|(given, _)| given == indent) {
-            return Some(format!("{there}{rest}"));
+            return Some(there.clone());
         }
         let new = self.rule.as_ref()?.apply(indent)?;
+        if self.sign.is_some_and(|sign| !only(&new, sign)) {
+            return None;
+        }
         let is_mixed = |text: &str| text.contains(' ') && text.contains('\t');
         let was_mixed = is_mixed(indent) || self.seen.iter().any(|(_, there)| is_mixed(there));
         if is_mixed(&new) && !was_mixed {
@@ -205,12 +245,24 @@ impl Fit {
         {
             return None;
         }
-        Some(new + rest)
+        Some(new)
     }
 
     /// The lines as they should be in the file. `None` if that is not clear.
     pub fn lines(&self, lines: &[String]) -> Option<Body> {
         if !self.is_same() && has_fixed_lines(lines) {
+            return None;
+        }
+        // Of one line, nobody knows how deep its neighbours are in the input.
+        // Two steps of the file can be one there.
+        let is_seen = |line: &String| {
+            let (indent, rest) = split(line);
+            rest.is_empty() || self.seen.iter().any(|(given, _)| given == indent)
+        };
+        if let Some(step) = self.step
+            && !lines.iter().all(is_seen)
+            && step_of(&lines.join("\n")).is_some_and(|given| given != step)
+        {
             return None;
         }
         lines.iter().map(|line| self.line(line)).collect()
@@ -220,38 +272,103 @@ impl Fit {
 /// Whether a string goes over several lines that stand no deeper than the first
 /// line of all. Code is deeper there, so these lines are as they have to be.
 fn has_fixed_lines(lines: &[String]) -> bool {
-    const SIGNS: [&str; 3] = ["\"\"\"", "'''", "`"];
     let depth = |line: &str| split(line).0.len();
     let Some(first) = lines.iter().find(|line| !line.trim().is_empty()) else {
         return false;
     };
-    let mut open: Option<&str> = None;
-    for line in lines {
-        if open.is_some() && !line.trim().is_empty() && depth(line) <= depth(first) {
-            return true;
+    let within = within_string(&lines.join("\n"));
+    let mut within = lines.iter().zip(within);
+    within.any(|(line, is_within)| {
+        is_within && !line.trim().is_empty() && depth(line) <= depth(first)
+    })
+}
+
+/// For each line, whether it starts within a string. This knows how strings of
+/// all these languages can start, not which language it is.
+fn within_string(text: &str) -> Vec<bool> {
+    let bytes = text.as_bytes();
+    let mut lines = vec![false];
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &text[at..];
+        let before = text[..at].chars().next_back();
+        let is_apart = !before.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let is_line_start = || {
+            let line = text[..at].rsplit('\n').next();
+            line.is_some_and(|line| line.trim().is_empty())
+        };
+        let is_comment = rest.starts_with("//") && before != Some(':')
+            || (rest.starts_with('#') && !rest.starts_with("#[") && !rest.starts_with("#\""))
+                && (rest[1..].starts_with(' ') || is_line_start());
+        // Where the string or comment ends, and whether it is a string.
+        let (length, is_string) = if is_comment {
+            (rest.find('\n').unwrap_or(rest.len()), false)
+        } else if rest.starts_with("/*") {
+            (rest.find("*/").map_or(rest.len(), |end| end + 2), false)
+        } else if let Some(length) = string_length(rest, is_apart, before) {
+            (length, true)
+        } else {
+            (rest.chars().next().map_or(1, char::len_utf8), false)
+        };
+        let breaks = rest[..length].matches('\n').count();
+        lines.resize(lines.len() + breaks, is_string);
+        at += length;
+    }
+    lines
+}
+
+/// The length of the string that starts here, if one does. `is_apart` says that
+/// a letter here starts a word.
+fn string_length(rest: &str, is_apart: bool, before: Option<char>) -> Option<usize> {
+    // Up to the sign, without a look at what is in between.
+    let until = |start: usize, sign: &str| -> usize {
+        let end = rest[start..].find(sign);
+        end.map_or(rest.len(), |end| start + end + sign.len())
+    };
+    // The same, but a backslash takes the next character with it.
+    let unescaped = |start: usize, sign: char| -> Option<usize> {
+        let mut chars = rest[start..].char_indices();
+        while let Some((index, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == sign {
+                return Some(start + index + 1);
+            }
         }
-        let is_comment = ["//", "#", "*"]
-            .iter()
-            .any(|sign| line.trim().starts_with(sign));
-        match open {
-            Some("r#") if line.contains("\"#") => open = None,
-            Some(sign) if sign != "r#" && line.matches(sign).count() % 2 == 1 => open = None,
-            Some(_) => {}
-            None if is_comment => {}
-            None if line
-                .split("r#\"")
-                .nth(1)
-                .is_some_and(|rest| !rest.contains("\"#")) =>
-            {
-                open = Some("r#");
-            }
-            None => {
-                let is_odd = |sign: &&str| line.matches(sign).count() % 2 == 1;
-                open = SIGNS.into_iter().find(is_odd);
-            }
+        None
+    };
+    for sign in ["\"\"\"", "'''"] {
+        if rest.starts_with(sign) {
+            return Some(until(sign.len(), sign));
         }
     }
-    false
+    let first = rest.chars().next()?;
+    // Raw strings of Rust and C++.
+    if first == 'r' && is_apart || first == 'r' && before == Some('b') {
+        let signs = rest[1..].len() - rest[1..].trim_start_matches('#').len();
+        if rest[1 + signs..].starts_with('"') {
+            let sign = format!("\"{}", "#".repeat(signs));
+            return Some(until(signs + 2, &sign));
+        }
+    }
+    if rest.starts_with("R\"")
+        && let Some((word, _)) = rest[2..].split_once('(')
+        && !word.contains(['"', ' ', '\n', ')'])
+    {
+        return Some(until(word.len() + 3, &format!("){word}\"")));
+    }
+    // In C#, two quotes stand for one there, which is as good as two strings.
+    if rest.starts_with("@\"") {
+        return Some(until(2, "\""));
+    }
+    match first {
+        '`' => Some(unescaped(1, '`').unwrap_or(rest.len())),
+        // One without an end is something else, such as a pattern.
+        '"' if before != Some('/') => unescaped(1, '"'),
+        // A character, or a string of one line. Or neither, as in `&'a str`.
+        '\'' => unescaped(1, '\'').filter(|end| !rest[..*end].contains('\n')),
+        _ => None,
+    }
 }
 
 /// Spaces that a line mostly goes deeper than the one before.
@@ -335,6 +452,33 @@ mod tests {
     }
 
     #[test]
+    fn lines_within_strings() {
+        for (text, expected) in [
+            ("a(\"b\nc\", d)\ne", "01 0"),
+            ("a('''\nb\n''')\nc", "011 0"),
+            ("x = \"\"\"a\n\"b\"\n\"\"\"\nc", "011 0"),
+            ("r#\"a\n\"\nb\"#\nc", "011 0"),
+            ("R\"x(a\n)\"\n)x\"\nc", "011 0"),
+            ("@\"C:\\\"\nc", "00"),
+            ("`a ${b}\nc`\nd", "01 0"),
+            // These start none.
+            ("// don't use ` or \"\nc", "00"),
+            ("# a \"\nc", "00"),
+            ("/* \" */ a\nc", "00"),
+            ("fn f<'a>(b: &'a str, c: char) {\n'\"'\n}", "000"),
+            ("a.replace(/\"/g, b)\nc\"d\"", "00"),
+            ("\"a\\\"b\"\nc", "00"),
+            ("\u{e9}'\u{e9}'\"\u{e9}\n\"", "01"),
+        ] {
+            let found: String = within_string(text)
+                .iter()
+                .map(|is_within| if *is_within { '1' } else { '0' })
+                .collect();
+            assert_eq!(found, expected.replace(' ', ""), "{text}");
+        }
+    }
+
+    #[test]
     fn what_is_not_clear_is_left_alone() {
         for (file, old, new) in [
             // Not moved as a whole.
@@ -343,6 +487,8 @@ mod tests {
             ("    a\n        b", "  a\n    b", "  a\n      c"),
             // Tabs in the file, spaces in deeper lines of the new text.
             ("\t\ta", "a", "a\n    b"),
+            // Lines of a string.
+            ("    a", "a", "a(\"b\nc\")"),
             // Nothing to take away.
             ("a", "    a", "    a\nb"),
         ] {
@@ -357,5 +503,17 @@ mod tests {
             found.lines(&body("a\n    b")).unwrap(),
             ["    a", "        b"]
         );
+        // Spaces in a file that has only tabs, and the other way round. Then
+        // steps of four that are two steps of the file, or one.
+        for (file, there, old, new) in [
+            ("\tx\na", "a", "    a", "    a\n        b"),
+            ("    x\na", "a", "\ta", "\ta\n\t\tb"),
+            ("x\n  y\n    a", "    a", "a", "a\n    b"),
+        ] {
+            let old = body(old);
+            let found = fit([(there, &old[0])], file);
+            let found = found.and_then(|fit| fit.lines(&body(new)));
+            assert_eq!(found, None, "{file:?} {new:?}");
+        }
     }
 }
