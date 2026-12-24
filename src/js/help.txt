@@ -1,0 +1,39 @@
+The script is JavaScript. It works on copies of the files; when it ends without an error,
+all files it changed are written together. If it throws, nothing is written.
+
+  aed run src/a.rs src/b.rs <<'JS'
+  const f = file("src/a.rs")
+  file("src/b.rs").append("\n" + f.cut("parse_header"))
+  f.replace("use std::io;\n", "")
+  JS
+
+  file(path)               a file of the command line; file() if there is only one.
+                           A new one is named there as well, and gets its text here
+  files                    all of them, also those that a directory or pattern stands for
+  print(...)               shown to you
+
+  f.text, f.path, f.exists text can be read and set
+  f.replace(old, new)      old is a string or RegExp and has to be there exactly once. A third
+                           argument says how often: 5, "all" (at least once) or "any" (0 too).
+                           /x/g means "all". new is a string or a function. $1 works for a
+                           RegExp only. Returns the number of matches
+  f.before(old, lines)     whole lines above or below the line with old; f.after(old, lines).
+                           The third argument is as above
+  f.append(lines)          at the end of the file
+  f.has(old), f.count(old)
+  f.symbol(name)           text of a function or type with its comments, such as "Reader::open"
+  f.cut(name)              the same, and removes it from the file
+  f.get(path)              value in JSON, YAML or TOML; undefined if there is none
+  f.set(path, value)       path is "/jobs/test/env" or ["a/b", 0]; "-" adds to a list. What is
+                           missing on the way is made. Comments stay
+  f.unset(path)
+
+Line breaks are \n here, whatever the file has. Always quote the word: <<'JS'. In `text`, a
+backslash, a backtick and ${ need a backslash before them; String.raw`text` keeps backslashes.
+The script has no network, no commands and no other files.
+
+Rename in all files:  aed run src tests <<'JS'
+  for (const f of files) f.replace(/\bold_name\b/, "new_name", "any")
+  JS
+
+For plain replacements, 'aed apply' is shorter.

@@ -63,6 +63,9 @@ How to write them:
 - If a line of your text starts with '@@ ', choose another mark for all directives:
   aed apply notes.md --mark '%%' <<'AED', then '%% replace', '%% with' and so on.
 
+To move code, rename across files, set keys in YAML and TOML, or compute the new text, write a
+short script:  aed run FILE... <<'JS'  See 'aed run --help'.
+
 For one short change:  aed replace 'old' 'new' FILE...   with --count N, --all or -E (regex)
 To see the result without writing:  aed diff, with the same input as apply
 

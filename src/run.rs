@@ -5,8 +5,10 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use crate::change::Change;
-use crate::document::{Charset, Document, LineEnding, MAX_BYTES};
+use crate::document::{Charset, Document, LineEnding, MAX_BYTES, Patch};
 use crate::guard::{Guard, Target, plain};
+use crate::js;
+use crate::lines;
 use crate::plan::{self, Done, Plan, Source, plural};
 use crate::problem::{Code, Exit, Problem, exit_of};
 use crate::report::{self, Data, EditData, FileData, HitData, MAX_HITS, Outcome, Status};
@@ -18,6 +20,10 @@ pub enum Command {
     Apply,
     Diff,
     Replace,
+    /// A script. `is_dry` shows what it would do.
+    Run {
+        is_dry: bool,
+    },
 }
 
 impl Command {
@@ -26,6 +32,7 @@ impl Command {
             Self::Apply => "apply",
             Self::Diff => "diff",
             Self::Replace => "replace",
+            Self::Run { .. } => "run",
         }
     }
 }
@@ -96,7 +103,7 @@ fn failed(request: &Request, data: &Data) -> Response {
     let what = match (exit, request.command) {
         (Exit::RolledBack, _) => "writing failed, all files are as before",
         (Exit::Partial, _) => "writing failed, and not all files are as before",
-        (_, Command::Diff) => "this would write nothing",
+        (_, Command::Diff | Command::Run { is_dry: true }) => "this would write nothing",
         _ => "nothing written",
     };
     let mut error = format!("{what}, exit {}\n", exit as u8);
@@ -135,6 +142,9 @@ fn carry_out(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>>
     script::check_mark(&request.mark).map_err(single)?;
     let encoding = request.encoding.as_deref().map(Charset::named);
     let encoding = encoding.transpose().map_err(single)?;
+    if let Command::Run { is_dry } = request.command {
+        return run_script(request, data, encoding, !is_dry);
+    }
     let targets = check_paths(request)?;
     // Only now, when it is clear that no file with secrets is meant.
     let edits = match &request.edits {
@@ -158,6 +168,88 @@ fn carry_out(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>>
     // Before anything is written, so that no mistake here can make a success
     // look like a failure.
     let text = finish(request, &files, &sources, &changes, &plan, data);
+    if is_writing {
+        write_all(&files, &sources, &changes, data)?;
+    }
+    Ok(text)
+}
+
+/// Runs a script on copies of the files, then writes those that it changed.
+fn run_script(
+    request: &Request,
+    data: &mut Data,
+    encoding: Option<Charset>,
+    is_writing: bool,
+) -> Result<String, Vec<Problem>> {
+    if request.files.is_empty() {
+        return Err(vec![Problem::usage(
+            "name the files that the script may change, as in: aed run src/a.rs <<'JS'",
+        )]);
+    }
+    let guard = Guard::new(request.root.as_deref(), request.allows_generated);
+    let session = js::Session::new(guard.map_err(|one| vec![one])?, &request.files, encoding)?;
+    let script = read_input()?;
+    let outcome = js::run(session, &script).map_err(|(mut problem, printed)| {
+        if let Some(line) = problem.input_line.take() {
+            let path = problem
+                .path
+                .take()
+                .map_or(String::new(), |path| path + ": ");
+            problem.message = format!("script line {line}: {path}{}", problem.message);
+        }
+        if !printed.is_empty() {
+            problem.message += &format!("\nprinted before that:\n{}", printed.trim_end());
+        }
+        vec![problem]
+    })?;
+    let mut targets = Vec::new();
+    let mut texts = Vec::new();
+    for copy in outcome.copies {
+        let old = copy.document.as_ref().map(Document::text);
+        if let Some(new) = copy.text.filter(|new| old != Some(new)) {
+            targets.push(copy.target);
+            texts.push((copy.document, new));
+        }
+    }
+    let mut text = outcome.printed;
+    if targets.is_empty() {
+        text += "the script changed nothing\n";
+        return Ok(text);
+    }
+    // From here on the files are locked, and have to be as the script saw them.
+    let (mut files, sources) = open_all(request, targets, encoding, is_writing)?;
+    let mut patches = Vec::new();
+    for (source, (before, new)) in sources.iter().zip(&texts) {
+        let bytes = |document: Option<&Document>| document.map(|one| one.bytes().to_vec());
+        if bytes(source.document.as_ref()) != bytes(before.as_ref()) {
+            let message = "was changed by another program meanwhile; run the command again";
+            return Err(vec![
+                Problem::new(Code::Changed, message).in_file(&source.shown),
+            ]);
+        }
+        let changes = lines::changes(source.text(), new).into_iter();
+        let changes = changes.map(|change| Patch {
+            start: change.old.start,
+            end: change.old.end,
+            new: new[change.new].to_owned(),
+            edit: 1,
+        });
+        patches.push(changes.collect());
+    }
+    let plan = Plan {
+        patches,
+        done: Vec::new(),
+        warnings: Vec::new(),
+    };
+    data.warnings.extend(left_overs(&files));
+    let changes = changes(&files, &sources, &plan, encoding)?;
+    for (file, change) in files.iter_mut().zip(&changes) {
+        file.is_modified = change.is_changed();
+    }
+    data.added = changes.iter().map(Change::added).sum();
+    data.removed = changes.iter().map(Change::removed).sum();
+    data.files = describe_files(&files, &sources, &changes, encoding, is_writing);
+    text += &finish(request, &files, &sources, &changes, &plan, data);
     if is_writing {
         write_all(&files, &sources, &changes, data)?;
     }
@@ -617,6 +709,17 @@ fn finish(
             _ => "applied",
         };
         let _ = match count {
+            count if matches!(request.command, Command::Run { .. }) => writeln!(
+                text,
+                "{} {}, +{} -{}",
+                match request.command {
+                    Command::Run { is_dry: true } => "would change",
+                    _ => "changed",
+                },
+                plural(count, "file"),
+                data.added,
+                data.removed
+            ),
             0 => writeln!(
                 text,
                 "{verb} {edits}, but the new text is the same as the old"

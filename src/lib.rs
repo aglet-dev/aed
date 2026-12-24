@@ -3,6 +3,7 @@
 pub mod change;
 pub mod document;
 pub mod guard;
+pub mod js;
 pub mod json;
 pub mod lines;
 pub mod markdown;

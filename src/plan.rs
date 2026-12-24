@@ -138,15 +138,7 @@ fn one<T>(problem: Problem) -> Result<T, Failed> {
 }
 
 pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
-    let mut planner = Planner {
-        sources,
-        patches: vec![Vec::new(); sources.len()],
-        done: Vec::new(),
-        json: HashMap::new(),
-        xml: BTreeMap::new(),
-        claimed: HashMap::new(),
-        warnings: Vec::new(),
-    };
+    let mut planner = Planner::new(sources);
     let mut problems = Vec::new();
     let mut used = vec![false; sources.len()];
     let labelled = |edit: &Edit, problem: Problem| Problem {
@@ -316,7 +308,28 @@ struct Match {
     filled: Option<String>,
 }
 
+/// The first and last line of a function or type.
+pub fn symbol_lines(
+    source: &Source,
+    name: &str,
+    line: Option<usize>,
+) -> Result<(usize, usize), Vec<Problem>> {
+    Planner::new(std::slice::from_ref(source)).symbol_lines(0, name, line)
+}
+
 impl<'a> Planner<'a> {
+    fn new(sources: &'a [Source]) -> Self {
+        Self {
+            sources,
+            patches: vec![Vec::new(); sources.len()],
+            done: Vec::new(),
+            json: HashMap::new(),
+            xml: BTreeMap::new(),
+            claimed: HashMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+
     fn document(&self, source: usize) -> Result<&'a Document, Failed> {
         let source = &self.sources[source];
         source.document.as_ref().ok_or_else(|| {

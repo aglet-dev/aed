@@ -68,6 +68,20 @@ enum Subcommand {
     /// Show what 'apply' would do, without writing
     #[command(after_help = SEE_HELP)]
     Diff(Input),
+    /// Edit with a script in JavaScript: move code, rename, set keys, compute
+    #[command(
+        override_usage = "aed run [--dry-run] FILE... <<'JS'",
+        after_help = include_str!("js/help.txt")
+    )]
+    Run {
+        /// Files that the script may read and change. A directory, or a pattern in
+        /// quotes such as 'src/**/*.rs', stands for all files there
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// Show what would change, without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Replace one short text
     #[command(after_help = "\
         OLD has to be there exactly once, in all files together. If OLD or NEW starts with\n\
@@ -167,6 +181,7 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
             mark = input.mark;
             (Command::Diff, input.files, input.more_files)
         }
+        Subcommand::Run { files, dry_run } => (Command::Run { is_dry: dry_run }, files, Vec::new()),
         Subcommand::Replace {
             old,
             new,
