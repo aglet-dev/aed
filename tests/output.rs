@@ -76,12 +76,13 @@ fn check_envelope(json: &Value, is_ok: bool) {
         );
     }
     for edit in data["edits"].as_array().unwrap() {
-        let keys: Vec<&str> = edit
+        let mut keys: Vec<&str> = edit
             .as_object()
             .unwrap()
             .keys()
             .map(String::as_str)
             .collect();
+        keys.sort_unstable();
         assert_eq!(
             keys,
             [
@@ -94,12 +95,13 @@ fn check_envelope(json: &Value, is_ok: bool) {
             ]
         );
         for hit in edit["hits"].as_array().unwrap() {
-            let keys: Vec<&str> = hit
+            let mut keys: Vec<&str> = hit
                 .as_object()
                 .unwrap()
                 .keys()
                 .map(String::as_str)
                 .collect();
+            keys.sort_unstable();
             assert_eq!(
                 keys,
                 ["end", "new_end", "new_start", "path", "start", "symbol"]
