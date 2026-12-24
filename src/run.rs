@@ -4,6 +4,8 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::batch::Batch;
 use crate::change::Change;
@@ -442,7 +444,7 @@ fn corrected(request: &Request, work: &mut Work) -> Result<Vec<Edit>, Vec<Proble
     }
     let input = match io::stdin().is_terminal() {
         true => String::new(),
-        false => read_input()?,
+        false => read_input_soon()?,
     };
     work.id = Some(id.to_owned());
     work.is_unchanged = true;
@@ -678,6 +680,20 @@ fn root_hint(request: &Request, guard: &Guard) -> String {
         Some(command) => format!("; to allow it: {command} <<'AED'"),
         None => String::new(),
     }
+}
+
+/// Reads the corrections. Some programs leave standard input open without ever
+/// writing to it, and here it is easy to forget that nothing is something to
+/// say, too.
+fn read_input_soon() -> Result<String, Vec<Problem>> {
+    const MAX_WAIT: Duration = Duration::from_secs(10);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(read_input()));
+    receiver.recv_timeout(MAX_WAIT).unwrap_or_else(|_| {
+        Err(vec![Problem::usage(
+            "no corrections arrived on standard input; to run the edits again as they are, add </dev/null",
+        )])
+    })
 }
 
 fn read_input() -> Result<String, Vec<Problem>> {

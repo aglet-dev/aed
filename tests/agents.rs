@@ -206,6 +206,25 @@ fn a_file_that_was_not_named_is_only_added() {
     assert_eq!(workspace.text("b.txt"), "one\ntwo\nthree\n");
 }
 
+/// Some programs give their commands a standard input that never ends.
+#[test]
+fn corrections_are_not_waited_for_without_end() {
+    let workspace = limits();
+    let output = workspace.apply(&["b.txt"], "@@ delete\nthree\n");
+    let mut command = workspace.command();
+    command
+        .args(workspace.retry_args(&output))
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let open = child.stdin.take();
+    let output = child.wait_with_output().unwrap();
+    drop(open);
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("add </dev/null"), "{error}");
+}
+
 #[test]
 fn only_files_that_the_command_names_are_changed() {
     let workspace = limits();
