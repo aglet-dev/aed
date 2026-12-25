@@ -786,7 +786,7 @@ fn read_input() -> Result<String, Vec<Problem>> {
     let mut input = io::stdin().lock();
     if input.is_terminal() {
         return Err(vec![Problem::usage(
-            "give the edits on standard input, as in: aed apply FILE <<'AED'. 'aed --help' shows how",
+            "give the edits on standard input, as in: aed apply FILE <<'AED'. 'aed skills apply' explains the edits",
         )]);
     }
     let mut bytes = Vec::new();
@@ -1042,7 +1042,9 @@ fn describe_edits(sources: &[Source], changes: &[Change], plan: &Plan) -> Vec<Ed
         let hits: Vec<HitData> = done.hits.iter().take(MAX_HITS).map(describe).collect();
         let mut moved = plan.moved.iter();
         let moved = moved.find(|moved| moved.edit == done.index);
-        let lines = hits.first().and_then(|hit| Some((hit.new_start?, hit.new_end?)));
+        let lines = hits
+            .first()
+            .and_then(|hit| Some((hit.new_start?, hit.new_end?)));
         let moved = moved.zip(lines);
         EditData {
             index: done.index,

@@ -25,14 +25,7 @@ const NOT_ABOUT_CODE: [&str; 14] = [
     "# frozen_string_literal",
 ];
 /// The same, if the comment starts the file.
-const ABOUT_THE_FILE: [&str; 6] = [
-    "copyright",
-    "license",
-    "licence",
-    "spdx",
-    "eslint",
-    "@file",
-];
+const ABOUT_THE_FILE: [&str; 6] = ["copyright", "license", "licence", "spdx", "eslint", "@file"];
 
 /// The languages of a file and its syntax tree.
 #[derive(Debug)]
@@ -166,7 +159,11 @@ impl<'a> Code<'a> {
             first = *start;
         }
         if first == 0 && line > 1 {
-            let end = self.text.split('\n').take(line - 1).map(|line| line.len() + 1);
+            let end = self
+                .text
+                .split('\n')
+                .take(line - 1)
+                .map(|line| line.len() + 1);
             let above = self.text[..end.sum::<usize>()].to_lowercase();
             if ABOUT_THE_FILE.iter().any(|word| above.contains(word)) {
                 return line;
@@ -236,7 +233,11 @@ impl<'a> Code<'a> {
         found.into_iter().map(|(_, at)| at).collect()
     }
 
-    fn leaves(&self, within: Range<usize>, is_meant: impl Fn(&Node) -> bool) -> Vec<(&'a str, usize)> {
+    fn leaves(
+        &self,
+        within: Range<usize>,
+        is_meant: impl Fn(&Node) -> bool,
+    ) -> Vec<(&'a str, usize)> {
         let mut found = Vec::new();
         walk(self.tree.root_node(), |node| {
             let is_outside = node.end_byte() <= within.start || node.start_byte() >= within.end;
@@ -353,7 +354,12 @@ impl<'a> Code<'a> {
             let modules = text.trim_start_matches("import").split(',');
             let modules = modules.map(|module| match module.split_once(" as ") {
                 Some((_, name)) => name.trim().to_owned(),
-                None => module.split('.').next().unwrap_or_default().trim().to_owned(),
+                None => module
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
             });
             return modules.collect();
         }
@@ -431,7 +437,11 @@ mod tests {
                 "f x x z w",
             ),
             ("a.ts", "const o = { a, b: c.d };\n", "o a c"),
-            ("a.go", "package p\nfunc F() { fmt.Println(x) }", "p F fmt x"),
+            (
+                "a.go",
+                "package p\nfunc F() { fmt.Println(x) }",
+                "p F fmt x",
+            ),
         ] {
             let code = parse(path, text);
             let names = code.names(0..text.len());

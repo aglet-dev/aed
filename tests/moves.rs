@@ -174,7 +174,10 @@ fn members_get_the_indentation_of_their_new_type() {
     );
     // From spaces to tabs.
     let (_, new, _) = between(
-        ("a.js", "class A {\n  a() {\n    if (1) {\n      x(`\n    y`);\n    }\n  }\n}\n"),
+        (
+            "a.js",
+            "class A {\n  a() {\n    if (1) {\n      x(`\n    y`);\n    }\n  }\n}\n",
+        ),
         ("b.js", Some("class B {\n\tb() {\n\t\treturn;\n\t}\n}\n")),
         "@@ move a to b.js into B",
     );
@@ -291,12 +294,13 @@ fn a_member_goes_to_the_same_type_in_the_other_file() {
 #[test]
 fn to_a_new_file() {
     let (old, new, output) = between(("a.rs", THREE), ("src/b.rs", None), "@@ move b to src/b.rs");
-    assert_eq!(
-        old,
-        "fn a() {\n    1;\n}\n\nfn c() {\n    3;\n}\n"
-    );
+    assert_eq!(old, "fn a() {\n    1;\n}\n\nfn c() {\n    3;\n}\n");
     assert_eq!(new, "fn b() {\n    2;\n}\n");
-    assert!(output.out.contains("src/b.rs | new file, +3"), "{}", output.out);
+    assert!(
+        output.out.contains("src/b.rs | new file, +3"),
+        "{}",
+        output.out
+    );
     // Its first lines can be given along with the move, in any order.
     let (_, new, _) = between(
         ("a.py", "def a():\n    pass\n"),
@@ -309,7 +313,10 @@ fn to_a_new_file() {
 #[test]
 fn constants_of_one_line_stay_together() {
     let (old, new, _) = between(
-        ("a.py", "import re\n\nA = 1\nB = 2\nC = 3\n\n\ndef a():\n    pass\n"),
+        (
+            "a.py",
+            "import re\n\nA = 1\nB = 2\nC = 3\n\n\ndef a():\n    pass\n",
+        ),
         ("b.py", Some("X = 1\nY = 2\n\n\ndef b():\n    pass\n")),
         "@@ move B to b.py after X\n@@ move C to b.py after Y",
     );
@@ -324,10 +331,7 @@ fn edits_of_the_code_go_along_with_it() {
         ("b.rs", Some("fn x() {}\n")),
         "@@ file a.rs\n@@ replace in b\nfn b\n@@ with\npub fn b\n@@ move b to b.rs\n@@ after\n    2;\n@@ insert\n    4;\n@@ replace\n3;\n@@ with\n5;\n@@ before\nfn b() {\n@@ insert\n/// B.\n",
     );
-    assert_eq!(
-        old,
-        "fn a() {\n    1;\n}\n\nfn c() {\n    5;\n}\n"
-    );
+    assert_eq!(old, "fn a() {\n    1;\n}\n\nfn c() {\n    5;\n}\n");
     assert_eq!(
         new,
         "fn x() {}\n\n/// B.\npub fn b() {\n    2;\n    4;\n}\n"
@@ -356,12 +360,23 @@ fn the_json_output_says_where_everything_is() {
     let edits = &json["data"]["edits"];
     let hit = &edits[0]["hits"][0];
     assert_eq!(
-        [&hit["start"], &hit["end"], &hit["new_start"], &hit["new_end"]],
+        [
+            &hit["start"],
+            &hit["end"],
+            &hit["new_start"],
+            &hit["new_end"]
+        ],
         [5, 7, 5, 7]
     );
-    assert_eq!((&hit["path"], &hit["new_path"]), (&"a.rs".into(), &"b.rs".into()));
+    assert_eq!(
+        (&hit["path"], &hit["new_path"]),
+        (&"a.rs".into(), &"b.rs".into())
+    );
     let hit = &edits[1]["hits"][0];
-    assert_eq!([&hit["start"], &hit["new_start"], &hit["new_end"]], [6, 6, 6]);
+    assert_eq!(
+        [&hit["start"], &hit["new_start"], &hit["new_end"]],
+        [6, 6, 6]
+    );
     assert_eq!(hit["new_path"], "b.rs");
     assert!(edits[2]["hits"][0].get("new_path").is_none());
     assert!(edits[2].get("moved").is_none());
@@ -378,8 +393,16 @@ fn mistakes_are_refused() {
         ("@@ move a after d", 1, "has no function or type 'd'"),
         ("@@ move a to c.rs", 2, "c.rs: is not among the files"),
         ("@@ move a after a", 2, "'a' cannot go after itself"),
-        ("@@ move a after b\n@@ move a after c", 2, "edit 1 moves 'a' already"),
-        ("@@ move a into b", 2, "'b' is a function, and 'into' is for types"),
+        (
+            "@@ move a after b\n@@ move a after c",
+            2,
+            "edit 1 moves 'a' already",
+        ),
+        (
+            "@@ move a into b",
+            2,
+            "'b' is a function, and 'into' is for types",
+        ),
         (
             "@@ move a after b\n@@ delete\nfn a() {\n    1;\n}",
             2,
@@ -396,8 +419,16 @@ fn mistakes_are_refused() {
     let class = "class A {\n  a() {\n  }\n}\nclass B {\n  b() {\n  }\n}\n";
     for (input, exit, part) in [
         ("@@ move A after A::a", 2, "'A' cannot go into itself"),
-        ("@@ move A into B\n@@ move A::a after b", 2, "are one in the other"),
-        ("@@ move A into B\n@@ move B::b into A", 2, "use two commands"),
+        (
+            "@@ move A into B\n@@ move A::a after b",
+            2,
+            "are one in the other",
+        ),
+        (
+            "@@ move A into B\n@@ move B::b into A",
+            2,
+            "use two commands",
+        ),
     ] {
         refused(&[("a.js", class)], input, exit, part);
     }
@@ -439,14 +470,54 @@ fn mistakes_are_refused() {
 #[test]
 fn code_that_is_no_whole_lines_is_refused() {
     for (name, text, input, part) in [
-        ("a.js", "x; function a() {\n}\nfunction b() {}\n", "@@ move a after b", "shares its first line with 'x;'"),
-        ("a.rs", "fn a() {} fn b() {}\nfn c() {}\n", "@@ move a after c", "shares a line with 'b'"),
-        ("a.go", "package a\n\ntype (\n\tA struct{}\n\tB struct{}\n)\n\nfunc c() {}\n", "@@ move A after c", "is in a group in parentheses"),
-        ("a.rs", "impl A { fn a() {} }\nfn c() {}\n", "@@ move c after a", "shares a line with what is around it"),
-        ("a.rs", "struct A;\nfn c() {}\n", "@@ move c into A", "has no 'impl A' block"),
-        ("a.go", "package a\n\ntype A struct{}\n\nfunc c() {}\n", "@@ move c into A", "stand beside their type in Go"),
-        ("A.java", "class A {\n    void a() {}\n}\n", "@@ move a after A", "has to be in a type"),
-        ("a.py", "class A: x = 1\ndef a(): pass\n", "@@ move a into A", "cannot tell where new lines would go"),
+        (
+            "a.js",
+            "x; function a() {\n}\nfunction b() {}\n",
+            "@@ move a after b",
+            "shares its first line with 'x;'",
+        ),
+        (
+            "a.rs",
+            "fn a() {} fn b() {}\nfn c() {}\n",
+            "@@ move a after c",
+            "shares a line with 'b'",
+        ),
+        (
+            "a.go",
+            "package a\n\ntype (\n\tA struct{}\n\tB struct{}\n)\n\nfunc c() {}\n",
+            "@@ move A after c",
+            "is in a group in parentheses",
+        ),
+        (
+            "a.rs",
+            "impl A { fn a() {} }\nfn c() {}\n",
+            "@@ move c after a",
+            "shares a line with what is around it",
+        ),
+        (
+            "a.rs",
+            "struct A;\nfn c() {}\n",
+            "@@ move c into A",
+            "has no 'impl A' block",
+        ),
+        (
+            "a.go",
+            "package a\n\ntype A struct{}\n\nfunc c() {}\n",
+            "@@ move c into A",
+            "stand beside their type in Go",
+        ),
+        (
+            "A.java",
+            "class A {\n    void a() {}\n}\n",
+            "@@ move a after A",
+            "has to be in a type",
+        ),
+        (
+            "a.py",
+            "class A: x = 1\ndef a(): pass\n",
+            "@@ move a into A",
+            "cannot tell where new lines would go",
+        ),
     ] {
         let files = [(name, text)];
         let workspace = Workspace::with(&[(name, text.as_bytes())]);
@@ -456,7 +527,10 @@ fn code_that_is_no_whole_lines_is_refused() {
     }
     // Where a member belongs in another file is for the agent to say.
     refused(
-        &[("a.rs", "impl A {\n    fn a() {}\n}\n"), ("b.rs", "fn b() {}\n")],
+        &[
+            ("a.rs", "impl A {\n    fn a() {}\n}\n"),
+            ("b.rs", "fn b() {}\n"),
+        ],
         "@@ file a.rs\n@@ move a to b.rs",
         2,
         "has no 'impl A', which 'a' is a part of",
@@ -477,7 +551,10 @@ fn a_name_that_is_there_already_can_be_right() {
         ("B.java", Some("class B {\n    void a() {}\n}\n")),
         "@@ file A.java\n@@ move a to B.java into B",
     );
-    assert_eq!(new, "class B {\n    void a() {}\n\n    void a(int x) {}\n}\n");
+    assert_eq!(
+        new,
+        "class B {\n    void a() {}\n\n    void a(int x) {}\n}\n"
+    );
     refused(
         &[
             ("A.java", "class A {\n    void a() { x(); }\n}\n"),
@@ -528,7 +605,10 @@ fn what_is_left_to_do_is_said() {
     assert!(!output.out.contains("check:"), "{}", output.out);
     // Files of one package see each other.
     let (_, _, output) = between(
-        ("p/a.go", "package p\n\nimport \"fmt\"\n\nfunc a() { fmt.Print(b()) }\n\nfunc b() { a() }\n"),
+        (
+            "p/a.go",
+            "package p\n\nimport \"fmt\"\n\nfunc a() { fmt.Print(b()) }\n\nfunc b() { a() }\n",
+        ),
         ("p/b.go", Some("package p\n")),
         "@@ move a to p/b.go",
     );
@@ -545,7 +625,11 @@ fn what_is_left_to_do_is_said() {
     let text = "static int a(void) {\n}\n\nint b(void) {\n    return a();\n}\n";
     let workspace = Workspace::with(&[("a.c", text.as_bytes())]);
     let output = workspace.apply(&["a.c"], "@@ move a after b");
-    assert!(output.out.contains("a is used at line 2, above its new place"));
+    assert!(
+        output
+            .out
+            .contains("a is used at line 2, above its new place")
+    );
 }
 
 #[test]
@@ -554,7 +638,11 @@ fn python_needs_a_body() {
     let workspace = Workspace::with(&[("a.py", text.as_bytes())]);
     let output = workspace.apply(&["a.py"], "@@ move a into B");
     assert_eq!(output.exit, 0);
-    assert!(output.out.contains("nothing is left in the class at line 1 of a.py"));
+    assert!(
+        output
+            .out
+            .contains("nothing is left in the class at line 1 of a.py")
+    );
 }
 
 #[test]
@@ -564,7 +652,10 @@ fn undo_puts_both_files_back() {
         ("b.rs", b"fn x() {}"),
     ]);
     let before = workspace.files();
-    let output = workspace.apply(&["a.rs", "b.rs", "c.rs"], "@@ file a.rs\n@@ move a to b.rs\n@@ move c to c.rs");
+    let output = workspace.apply(
+        &["a.rs", "b.rs", "c.rs"],
+        "@@ file a.rs\n@@ move a to b.rs\n@@ move c to c.rs",
+    );
     assert_eq!(output.exit, 0, "{}", output.text());
     assert_eq!(workspace.text("b.rs"), "fn x() {}\n\nfn a() {\n    1;\n}");
     let id = workspace.undo_id(&output);
@@ -634,7 +725,12 @@ fn real_code_keeps_all_of_its_lines() {
         usize::try_from(state % below as u64).unwrap()
     };
     let mut count = 0;
-    for name in ["src/change.rs", "src/head.rs", "src/problem.rs", "src/undo.rs"] {
+    for name in [
+        "src/change.rs",
+        "src/head.rs",
+        "src/problem.rs",
+        "src/undo.rs",
+    ] {
         let text = std::fs::read_to_string(name).unwrap().replace("\r\n", "\n");
         let parsed = parse_text(name.as_ref(), &text).unwrap();
         let symbols = parsed.symbols.iter();

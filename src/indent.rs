@@ -505,7 +505,12 @@ mod tests {
     fn moved_code_gets_the_indentation_of_its_new_place() {
         let (four, two, tabs) = ("a\n    b", "a\n  b", "a\n\tb");
         for (text, places, files, expected) in [
-            ("    a\n        b\n#c\n", ("    ", ""), (four, four), "a\n    b\n#c\n"),
+            (
+                "    a\n        b\n#c\n",
+                ("    ", ""),
+                (four, four),
+                "a\n    b\n#c\n",
+            ),
             ("a\n    b", ("", "  "), (four, two), "  a\n      b"),
             ("    a\n         b", ("    ", ""), (four, tabs), "a\n\t b"),
             ("\ta\n\t\tb", ("\t", "  "), (tabs, two), "  a\n    b"),

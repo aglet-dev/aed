@@ -264,7 +264,8 @@ pub struct Input {
     pub broken: Option<Vec<usize>>,
 }
 
-const KEYWORDS: [&str; 15] = [
+/// What starts an edit.
+pub const KEYWORDS: [&str; 15] = [
     "replace",
     "regex",
     "delete",
@@ -281,7 +282,8 @@ const KEYWORDS: [&str; 15] = [
     "xcstrings",
     "xml",
 ];
-const PARTS: [&str; 3] = ["with", "insert", "to"];
+/// What divides the parts of an edit.
+pub const PARTS: [&str; 3] = ["with", "insert", "to"];
 /// Only for `aed retry`.
 const CORRECTIONS: [&str; 2] = ["edit", "drop"];
 
@@ -1163,17 +1165,25 @@ fn read_move(text: &str, mark: &str) -> Result<Op, String> {
     parts.push((keyword, text[start.min(text.len())..].trim()));
     let part = |name: &str| {
         let mut parts = parts.iter();
-        parts.find(|(other, _)| *other == name).map(|(_, part)| *part)
+        parts
+            .find(|(other, _)| *other == name)
+            .map(|(_, part)| *part)
     };
     let what = part("").unwrap_or_default();
     if what.is_empty() {
-        return Err(format!("'{mark} move' needs the name of a function or type, {example}"));
+        return Err(format!(
+            "'{mark} move' needs the name of a function or type, {example}"
+        ));
     }
     if parts.len() == 1 {
         return Err(format!("say where '{what}' goes, {example}"));
     }
     if let Some((keyword, _)) = parts.iter().find(|(_, part)| part.is_empty()) {
-        let what = if *keyword == "to" { "the path of a file" } else { "a name" };
+        let what = if *keyword == "to" {
+            "the path of a file"
+        } else {
+            "a name"
+        };
         return Err(format!("'{keyword}' needs {what} behind it, {example}"));
     }
     let named = |text: &str| match read_scope(text) {

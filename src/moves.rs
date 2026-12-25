@@ -187,7 +187,9 @@ impl Source {
     fn has(&self, what: &Named) -> bool {
         self.parsed().is_some_and(|parsed| {
             let query = Name::new(&what.name, parsed.language);
-            !symbol::find(&parsed.symbols, &query, None).matches.is_empty()
+            !symbol::find(&parsed.symbols, &query, None)
+                .matches
+                .is_empty()
         })
     }
 }
@@ -267,7 +269,11 @@ impl<'a> Planner<'a> {
         }
         let document = self.known(source);
         let own_line = document.line(document.line_of(symbol.signature_range.start));
-        let is_in_parts = |line: usize| parts.iter().any(|(start, end)| (*start..=*end).contains(&line));
+        let is_in_parts = |line: usize| {
+            parts
+                .iter()
+                .any(|(start, end)| (*start..=*end).contains(&line))
+        };
         let declared = self.sources[source].symbols().filter(|other| {
             other.is_declaration && other.name == symbol.name && !is_in_parts(other.start)
         });
@@ -301,11 +307,7 @@ impl<'a> Planner<'a> {
             .or_else(|| Language::of(Path::new(&to.shown)));
         match (from, to) {
             (Some(from), Some(to)) if !is_related(from, to) => {
-                let message = format!(
-                    "is {}, and the code to move is {}",
-                    to.name(),
-                    from.name()
-                );
+                let message = format!("is {}, and the code to move is {}", to.name(), from.name());
                 self.fail(goal, Problem::usage(message))
             }
             _ => Ok(()),
@@ -333,7 +335,9 @@ impl<'a> Planner<'a> {
             .any(|sign| own.trim_start().starts_with(sign));
         if !is_blank(own) && !is_attribute {
             let own = own.trim();
-            return Some(format!("'{name}' shares its first line with '{own}'; {instead}"));
+            return Some(format!(
+                "'{name}' shares its first line with '{own}'; {instead}"
+            ));
         }
         let language = self.sources[source].parsed()?.language;
         if language == Language::Go && !own.is_empty() && symbol.depth == 0 {
@@ -341,7 +345,9 @@ impl<'a> Planner<'a> {
         }
         let has_hashes = matches!(language, Language::Python | Language::Ruby);
         let more = code_after(document.line(symbol.end)).filter(|_| !has_hashes)?;
-        Some(format!("'{name}' shares its last line with '{more}'; {instead}"))
+        Some(format!(
+            "'{name}' shares its last line with '{more}'; {instead}"
+        ))
     }
 
     /// The lines of a symbol with all that belongs to it, and the names of what
@@ -351,9 +357,7 @@ impl<'a> Planner<'a> {
         let text = self.known(source).text();
         let language = file.parsed().map(|parsed| parsed.language);
         let is_overload = |other: &Symbol| {
-            other.is_declaration
-                && other.name == symbol.name
-                && language.is_some_and(is_script)
+            other.is_declaration && other.name == symbol.name && language.is_some_and(is_script)
         };
         let is_part = |other: &Symbol| {
             // `Display for Reader`, perhaps with a module before it.
@@ -456,7 +460,9 @@ impl<'a> Planner<'a> {
         let file = &self.sources[goal];
         let document = self.known(goal);
         let (parts, _) = self.parts(goal, found, anchor.line.is_some());
-        let part = parts.iter().find(|(start, end)| (*start..=*end).contains(&found.start));
+        let part = parts
+            .iter()
+            .find(|(start, end)| (*start..=*end).contains(&found.start));
         let (start, end) = *part.expect("a symbol is one of its parts");
         let is_before = matches!(place, Place::Before(_));
         let outer = file.around(found);
@@ -468,7 +474,9 @@ impl<'a> Planner<'a> {
         let indent = indent_of(own_line);
         let is_grouped = found.depth == 0
             && !indent.is_empty()
-            && file.parsed().is_some_and(|parsed| parsed.language == Language::Go);
+            && file
+                .parsed()
+                .is_some_and(|parsed| parsed.language == Language::Go);
         if shares || is_grouped {
             let message = format!(
                 "nothing can be moved {before}'{}', which {}",
@@ -484,7 +492,9 @@ impl<'a> Planner<'a> {
             true => document.line_range(start, start).map(|range| range.start),
             false => document.line_range(end, end).map(|range| range.end + 1),
         };
-        let at = at.expect("the symbol is in the text").min(document.text().len());
+        let at = at
+            .expect("the symbol is in the text")
+            .min(document.text().len());
         Ok(Spot {
             source: goal,
             range: at..at,
@@ -503,9 +513,7 @@ impl<'a> Planner<'a> {
     }
 
     fn owner_in(&self, around: Option<&Symbol>) -> Option<String> {
-        around
-            .filter(|around| !is_space(around.kind))
-            .map(scope_of)
+        around.filter(|around| !is_space(around.kind)).map(scope_of)
     }
 
     /// The type, or in Rust the `impl` block, that new members go into.
@@ -531,7 +539,10 @@ impl<'a> Planner<'a> {
             );
             return self.fail(goal, Problem::usage(message));
         }
-        let has_impl = matches!(symbol.kind, Kind::Enum | Kind::Struct | Kind::Type | Kind::Union);
+        let has_impl = matches!(
+            symbol.kind,
+            Kind::Enum | Kind::Struct | Kind::Type | Kind::Union
+        );
         if language != Some(Language::Rust) || !has_impl {
             return Ok(symbol);
         }
@@ -568,14 +579,15 @@ impl<'a> Planner<'a> {
         let (own, end) = self.frame(goal, outer);
         let first = document.line_of(outer.signature_range.start);
         let outer_indent = indent_of(document.line(first));
-        let inner = file
-            .symbols()
-            .find(|one| one.depth == outer.depth + 1 && one.start >= outer.start && one.end <= outer.end);
+        let inner = file.symbols().find(|one| {
+            one.depth == outer.depth + 1 && one.start >= outer.start && one.end <= outer.end
+        });
         let indent = match inner {
             Some(inner) => indent_of(document.line(document.line_of(inner.signature_range.start))),
             None => {
                 let mut lines = (end + 1..own.1).map(|line| document.line(line));
-                let line = lines.find(|line| !is_blank(line) && indent_of(line).len() > outer_indent.len());
+                let line = lines
+                    .find(|line| !is_blank(line) && indent_of(line).len() > outer_indent.len());
                 line.map_or("", indent_of)
             }
         };
@@ -594,7 +606,10 @@ impl<'a> Planner<'a> {
             scope: Some(scope_of(outer)),
         };
         let last_line = document.line(own.1);
-        let last_start = document.line_range(own.1, own.1).expect("it is in the text").start;
+        let last_start = document
+            .line_range(own.1, own.1)
+            .expect("it is in the text")
+            .start;
         if self.is_python(goal) {
             if own.1 > end {
                 let at = (last_start + last_line.len() + 1).min(text.len());
@@ -618,12 +633,7 @@ impl<'a> Planner<'a> {
     }
 
     /// The end of a file, or of the same type or module there.
-    fn end(
-        &self,
-        goal: usize,
-        symbol: &Symbol,
-        around: Option<&Symbol>,
-    ) -> Result<Spot, Failed> {
+    fn end(&self, goal: usize, symbol: &Symbol, around: Option<&Symbol>) -> Result<Spot, Failed> {
         let file = &self.sources[goal];
         if let Some(around) = around {
             let same = file.symbols().filter(|other| {
@@ -710,7 +720,8 @@ impl<'a> Planner<'a> {
                 let is_export = |line: &str| {
                     let name = line.strip_prefix("export default ").map(|name| {
                         let name = name.trim_end().trim_end_matches(';');
-                        name.chars().all(|c| c.is_alphanumeric() || "_$".contains(c))
+                        name.chars()
+                            .all(|c| c.is_alphanumeric() || "_$".contains(c))
                     });
                     name == Some(true)
                         || line.starts_with("module.exports")
@@ -740,7 +751,9 @@ impl<'a> Planner<'a> {
         let lines: Vec<&str> = text.split('\n').collect();
         let inner = file.symbols().filter(|symbol| match frame {
             Some(((start, end), _)) => {
-                symbol.start >= start && symbol.end <= end && (symbol.start, symbol.end) != (start, end)
+                symbol.start >= start
+                    && symbol.end <= end
+                    && (symbol.start, symbol.end) != (start, end)
             }
             None => true,
         });
@@ -758,7 +771,9 @@ impl<'a> Planner<'a> {
             let count = between.iter().take_while(|line| is_blank(line)).count();
             let has_code = between[count..].iter().any(|line| {
                 let line = line.trim_start();
-                !["//", "/*", "*", "#"].iter().any(|sign| line.starts_with(sign))
+                !["//", "/*", "*", "#"]
+                    .iter()
+                    .any(|sign| line.starts_with(sign))
             });
             if let Some(number) = counts.get_mut(count).filter(|_| !has_code) {
                 *number += 1;
@@ -777,7 +792,10 @@ impl<'a> Planner<'a> {
         for (index, one) in moves.iter().enumerate() {
             problems.extend(self.conflict(&moves, index).map(|message| {
                 let shown = &self.sources[one.source].shown;
-                self.labelled(one.edit, Problem::new(Code::Overlap, message).in_file(shown))
+                self.labelled(
+                    one.edit,
+                    Problem::new(Code::Overlap, message).in_file(shown),
+                )
             }));
         }
         if problems.len() > before {
@@ -787,7 +805,8 @@ impl<'a> Planner<'a> {
         let mut contents = Vec::new();
         for (index, one) in moves.iter().enumerate() {
             let patches = inner.iter().filter(|(owner, _, _)| *owner == index);
-            let patches: Vec<(usize, Patch)> = patches.map(|(_, at, patch)| (*at, patch.clone())).collect();
+            let patches: Vec<(usize, Patch)> =
+                patches.map(|(_, at, patch)| (*at, patch.clone())).collect();
             match self.content(one, &patches) {
                 Ok(content) => contents.push(content),
                 Err(problem) => problems.push(self.labelled(one.edit, problem)),
@@ -880,9 +899,9 @@ impl<'a> Planner<'a> {
         };
         for (number, other) in moves.iter().enumerate() {
             let is_inside = other.source == one.spot.source
-                && ranges(other)
-                    .iter()
-                    .any(|range| range.start < one.spot.range.start && one.spot.range.start < range.end);
+                && ranges(other).iter().any(|range| {
+                    range.start < one.spot.range.start && one.spot.range.start < range.end
+                });
             if is_inside && number == index {
                 return Some(format!("'{}' cannot go into itself", one.name));
             }
@@ -924,7 +943,10 @@ impl<'a> Planner<'a> {
         for source in 0..self.sources.len() {
             let mut kept = Vec::new();
             let mut position = Vec::new();
-            for (at, patch) in std::mem::take(&mut self.patches[source]).into_iter().enumerate() {
+            for (at, patch) in std::mem::take(&mut self.patches[source])
+                .into_iter()
+                .enumerate()
+            {
                 let hits = self.done.iter().flat_map(|done| &done.hits);
                 let mut hits = hits.filter(|hit| hit.source == source && hit.patch == at);
                 let hit = hits.next().map(|hit| hit.range.clone());
@@ -1018,7 +1040,12 @@ impl<'a> Planner<'a> {
             let starts = tree.map_or_else(Vec::new, |tree| tree.starts());
             let from = one.indent.as_str();
             let units = indent::units(text, goal);
-            let moved = indent::moved(&new_lines, |line| starts.get(line) != Some(&Start::String), (from, &one.spot.indent), units);
+            let moved = indent::moved(
+                &new_lines,
+                |line| starts.get(line) != Some(&Start::String),
+                (from, &one.spot.indent),
+                units,
+            );
             lines.extend(moved);
         }
         if lines.iter().all(|line| is_blank(line)) {
@@ -1135,7 +1162,11 @@ impl<'a> Planner<'a> {
             let is_alike = one.around.is_some() == around.is_some();
             self.gap(one.source, one.around, false).filter(|_| is_alike)
         });
-        let usual = if around.is_none() && self.is_python(one.source) { 2 } else { 1 };
+        let usual = if around.is_none() && self.is_python(one.source) {
+            2
+        } else {
+            1
+        };
         gap.unwrap_or(usual).max(usize::from(!is_short))
     }
 
@@ -1182,7 +1213,11 @@ impl<'a> Planner<'a> {
         let mut coming: Vec<(usize, usize)> = Vec::new();
         let mut made: Vec<(usize, Patch, Range<usize>)> = Vec::new();
         let mut brackets: Vec<usize> = Vec::new();
-        for (index, one) in moves.iter().enumerate().filter(|(_, one)| one.spot.source == source) {
+        for (index, one) in moves
+            .iter()
+            .enumerate()
+            .filter(|(_, one)| one.spot.source == source)
+        {
             if one.spot.is_in_line {
                 brackets.push(index);
             } else {
@@ -1194,7 +1229,9 @@ impl<'a> Planner<'a> {
         coming.sort_unstable();
         let mut patches: Vec<Patch> = Vec::new();
         for (start, end) in runs {
-            let here = coming.iter().filter(|(line, _)| (start..=end).contains(line));
+            let here = coming
+                .iter()
+                .filter(|(line, _)| (start..=end).contains(line));
             let here: Vec<(usize, usize)> = here.copied().collect();
             let frames = moves.iter().flat_map(|one| {
                 let old = one.around.filter(|_| one.source == source);
@@ -1218,7 +1255,8 @@ impl<'a> Planner<'a> {
                 )
             };
             let is_short = |line: Option<usize>| {
-                let is_one = |symbol: &Symbol| symbol.start == symbol.end && Some(symbol.start) == line;
+                let is_one =
+                    |symbol: &Symbol| symbol.start == symbol.end && Some(symbol.start) == line;
                 file.symbols().any(is_one)
             };
             // How many empty lines are to be left of these.
@@ -1241,7 +1279,8 @@ impl<'a> Planner<'a> {
                 patches.extend(self.shortened(&starts, &taken, all, count).0);
                 continue;
             };
-            let needed = |index: usize, is_short| self.needed(&moves[index], &contents[index], is_short);
+            let needed =
+                |index: usize, is_short| self.needed(&moves[index], &contents[index], is_short);
             let above = start..first.0;
             let have = blank(&above).1;
             parts.push((
@@ -1273,9 +1312,18 @@ impl<'a> Planner<'a> {
             }
             for (number, (line, index)) in here.iter().enumerate() {
                 let (before, content) = (more[number], &contents[*index]);
-                let after = if number + 1 == here.len() { more[number + 1] } else { 0 };
-                let at = starts.get(*line).copied().unwrap_or(text.len()).min(text.len());
-                let new = "\n".repeat(before) + &content.lines.join("\n") + "\n" + &"\n".repeat(after);
+                let after = if number + 1 == here.len() {
+                    more[number + 1]
+                } else {
+                    0
+                };
+                let at = starts
+                    .get(*line)
+                    .copied()
+                    .unwrap_or(text.len())
+                    .min(text.len());
+                let new =
+                    "\n".repeat(before) + &content.lines.join("\n") + "\n" + &"\n".repeat(after);
                 let patch = Patch {
                     start: at,
                     end: at,
@@ -1293,10 +1341,17 @@ impl<'a> Planner<'a> {
             };
             let above = number.checked_sub(1).and_then(|above| brackets.get(above));
             let (start, before) = match above.filter(|above| is_same(Some(above))) {
-                Some(above) => (spot.range.end, self.needed(one, content, contents[*above].is_short())),
+                Some(above) => (
+                    spot.range.end,
+                    self.needed(one, content, contents[*above].is_short()),
+                ),
                 None => (spot.range.start, 1),
             };
-            let after = if is_same(brackets.get(number + 1)) { "" } else { &spot.after };
+            let after = if is_same(brackets.get(number + 1)) {
+                ""
+            } else {
+                &spot.after
+            };
             let patch = Patch {
                 start,
                 end: spot.range.end,
@@ -1306,10 +1361,16 @@ impl<'a> Planner<'a> {
             made.push((*index, patch, before..before + content.lines.len()));
         }
         // A new file, for which an edit can give the first lines.
-        if file.document.is_none() && let Some((index, patch, lines)) = made.first_mut() {
+        if file.document.is_none()
+            && let Some((index, patch, lines)) = made.first_mut()
+        {
             let first = self.patches[source].first().map_or("", |patch| &patch.new);
             if !first.trim().is_empty() {
-                let have = first.lines().rev().take_while(|line| is_blank(line)).count();
+                let have = first
+                    .lines()
+                    .rev()
+                    .take_while(|line| is_blank(line))
+                    .count();
                 let needed = self.needed(&moves[*index], &contents[*index], false);
                 let more = needed.saturating_sub(have);
                 patch.new.insert_str(0, &"\n".repeat(more));

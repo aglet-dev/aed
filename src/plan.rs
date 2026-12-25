@@ -206,7 +206,8 @@ pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
         let only = (edit.target == Target::Only && sources.len() > 1)
             .then(|| moves::only_source(sources, &edit.op))
             .flatten();
-        let selected = match only.map_or_else(|| select(sources, &edit.target), |one| Ok(vec![one])) {
+        let selected = match only.map_or_else(|| select(sources, &edit.target), |one| Ok(vec![one]))
+        {
             Ok(selected) => selected,
             Err(problem) => {
                 problems.push(labelled(edit, problem));
@@ -277,16 +278,14 @@ fn select(sources: &[Source], target: &Target) -> Result<Vec<usize>, Problem> {
         Target::Only => Err(Problem::usage(
             "which file is it for? With several files, put '@@ file PATH' or '@@ file *' before it",
         )),
-        Target::Path(path) => {
-            match sources.iter().position(|source| source.is_called(path)) {
-                Some(index) => Ok(vec![index]),
-                None => Err(Problem::new(
-                    Code::UndeclaredFile,
-                    "is not among the files of the command line; add it there",
-                )
-                .in_file(path)),
-            }
-        }
+        Target::Path(path) => match sources.iter().position(|source| source.is_called(path)) {
+            Some(index) => Ok(vec![index]),
+            None => Err(Problem::new(
+                Code::UndeclaredFile,
+                "is not among the files of the command line; add it there",
+            )
+            .in_file(path)),
+        },
     }
 }
 
@@ -1558,7 +1557,10 @@ impl<'a> Planner<'a> {
     /// go with it.
     pub fn beside(&self, source: usize, symbol: &Symbol) -> Option<&'a str> {
         let file = &self.sources[source];
-        let lines = file.document.as_ref()?.line_range(symbol.start, symbol.end)?;
+        let lines = file
+            .document
+            .as_ref()?
+            .line_range(symbol.start, symbol.end)?;
         let is_apart = |other: &&Symbol| {
             let is_beside = other.depth == symbol.depth
                 && other.signature_range != symbol.signature_range

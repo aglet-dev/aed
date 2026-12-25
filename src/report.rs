@@ -127,11 +127,11 @@ struct ErrorData {
 
 /// The object that every command prints with `--json`.
 #[derive(Debug, Serialize)]
-struct Envelope<'a> {
+struct Envelope<'a, T: Serialize> {
     schema: u32,
     ok: bool,
     command: Option<&'a str>,
-    data: Option<&'a Data>,
+    data: Option<&'a T>,
     truncated: bool,
     /// Always `null`: there is nothing to go on with.
     next: Option<Vec<String>>,
@@ -166,7 +166,20 @@ pub fn failure_json(command: Option<&str>, data: Option<&Data>, main: &Problem) 
     })
 }
 
-fn to_json(envelope: &Envelope) -> String {
+/// A result that has nothing to do with files.
+pub fn other_json(command: &str, data: &impl Serialize) -> String {
+    to_json(&Envelope {
+        schema: SCHEMA_VERSION,
+        ok: true,
+        command: Some(command),
+        data: Some(data),
+        truncated: false,
+        next: None,
+        error: None,
+    })
+}
+
+fn to_json(envelope: &Envelope<impl Serialize>) -> String {
     serde_json::to_string(envelope).expect("all of it is plain data")
 }
 

@@ -84,9 +84,8 @@ struct Side<'a> {
 fn defined(symbols: &[Symbol]) -> HashSet<&str> {
     let is_space = |name: &str| {
         let mut symbols = symbols.iter();
-        symbols.any(|other| {
-            matches!(other.kind, Kind::Module | Kind::Namespace) && other.name == name
-        })
+        symbols
+            .any(|other| matches!(other.kind, Kind::Module | Kind::Namespace) && other.name == name)
     };
     let listed = symbols.iter().filter(|symbol| {
         !matches!(symbol.kind, Kind::Block | Kind::Impl | Kind::Extension)
@@ -239,7 +238,11 @@ pub fn check(moved: &Moved, changes: &[Change], (start, end): (usize, usize)) ->
     }
     let is_shared = is_shared(language, &from.shown, &to.shown);
     let is_missing = |used: &&&str| !new.imports_name(used) && !new.defined.contains(**used);
-    let statements: HashSet<String> = new.imports.iter().map(|import| new.statement(import)).collect();
+    let statements: HashSet<String> = new
+        .imports
+        .iter()
+        .map(|import| new.statement(import))
+        .collect();
     let old_imports = old.imports();
     for import in &old_imports {
         let names = used.iter().filter(is_missing);
@@ -269,13 +272,17 @@ pub fn check(moved: &Moved, changes: &[Change], (start, end): (usize, usize)) ->
         language,
         Language::Cpp | Language::CSharp | Language::Java | Language::Kotlin | Language::Swift
     );
-    if let Some(was_in) = moved.was_in.as_deref().filter(|_| has_implicit_owner && moved.was_in != moved.is_in)
+    if let Some(was_in) = moved
+        .was_in
+        .as_deref()
+        .filter(|_| has_implicit_owner && moved.was_in != moved.is_in)
         && let Some(parsed) = from.new_parsed()
     {
         let members = parsed.symbols.iter();
         let members = members.filter(|symbol| owner(&symbol.name) == Some(was_in));
         let members = members.filter(|symbol| used.contains(&last(&symbol.name)));
-        data.left_behind.extend(members.map(|symbol| symbol.name.clone()));
+        data.left_behind
+            .extend(members.map(|symbol| symbol.name.clone()));
         data.left_behind.dedup();
     }
     let all = rest.code.names(0..rest.text().len());
@@ -307,9 +314,9 @@ pub fn check(moved: &Moved, changes: &[Change], (start, end): (usize, usize)) ->
 /// Whether other files cannot use what is in these lines.
 fn is_private(to: &Change, name: &str, (start, end): (usize, usize), language: Language) -> bool {
     let symbols = to.new_parsed().map_or(&[][..], |parsed| &parsed.symbols);
-    let symbol = symbols.iter().find(|symbol| {
-        symbol.start >= start && symbol.end <= end && last(&symbol.name) == name
-    });
+    let symbol = symbols
+        .iter()
+        .find(|symbol| symbol.start >= start && symbol.end <= end && last(&symbol.name) == name);
     let Some(symbol) = symbol else {
         return false;
     };
@@ -364,12 +371,21 @@ fn range(start: usize, end: usize) -> String {
 impl MoveData {
     /// What was moved, in one line.
     pub fn summary(&self) -> String {
-        let parts: Vec<String> = self.parts.iter().map(|part| range(part.start, part.end)).collect();
+        let parts: Vec<String> = self
+            .parts
+            .iter()
+            .map(|part| range(part.start, part.end))
+            .collect();
         let parts = match parts.as_slice() {
             [one] => one.clone(),
             parts => format!(
                 "lines {}",
-                list(&parts.iter().map(|part| part.split_once(' ').map_or("", |(_, lines)| lines)).collect::<Vec<_>>())
+                list(
+                    &parts
+                        .iter()
+                        .map(|part| part.split_once(' ').map_or("", |(_, lines)| lines))
+                        .collect::<Vec<_>>()
+                )
             ),
         };
         let to = range(self.new_start, self.new_end);
@@ -377,7 +393,10 @@ impl MoveData {
         let name = &self.name;
         match self.path == self.new_path {
             true => format!("moved {name}{others} from {parts} to {to}"),
-            false => format!("moved {name}{others} from {} {parts} to {} {to}", self.path, self.new_path),
+            false => format!(
+                "moved {name}{others} from {} {parts} to {} {to}",
+                self.path, self.new_path
+            ),
         }
     }
 
@@ -391,14 +410,21 @@ impl MoveData {
         } = self;
         let name = last(name);
         let mut notes = Vec::new();
-        for import in self.missing_imports.iter().filter(|import| !import.names.is_empty()) {
+        for import in self
+            .missing_imports
+            .iter()
+            .filter(|import| !import.names.is_empty())
+        {
             notes.push(format!(
                 "{new_path} has no import for {}; {path} has: {}",
                 list(&import.names),
                 import.statement
             ));
         }
-        let unclear = self.missing_imports.iter().filter(|import| import.names.is_empty());
+        let unclear = self
+            .missing_imports
+            .iter()
+            .filter(|import| import.names.is_empty());
         let unclear: Vec<&str> = unclear.map(|import| import.statement.as_str()).collect();
         if !unclear.is_empty() {
             notes.push(format!(
@@ -419,7 +445,9 @@ impl MoveData {
             ));
         }
         if self.is_private {
-            notes.push(format!("{name} is private in {new_path}, and {path} uses it"));
+            notes.push(format!(
+                "{name} is private in {new_path}, and {path} uses it"
+            ));
         }
         for import in &self.unused_imports {
             notes.push(format!(
