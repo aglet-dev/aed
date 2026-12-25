@@ -788,6 +788,9 @@ impl<'a> Planner<'a> {
     /// it.
     pub fn finish_moves(&mut self, problems: &mut Vec<Problem>) {
         let moves = std::mem::take(&mut self.moves);
+        if moves.is_empty() {
+            return;
+        }
         let before = problems.len();
         for (index, one) in moves.iter().enumerate() {
             problems.extend(self.conflict(&moves, index).map(|message| {
@@ -943,14 +946,17 @@ impl<'a> Planner<'a> {
         for source in 0..self.sources.len() {
             let mut kept = Vec::new();
             let mut position = Vec::new();
+            // The first text that each patch is for.
+            let mut ranges: HashMap<usize, Range<usize>> = HashMap::new();
+            let hits = self.done.iter().flat_map(|done| &done.hits);
+            for hit in hits.filter(|hit| hit.source == source) {
+                ranges.entry(hit.patch).or_insert_with(|| hit.range.clone());
+            }
             for (at, patch) in std::mem::take(&mut self.patches[source])
                 .into_iter()
                 .enumerate()
             {
-                let hits = self.done.iter().flat_map(|done| &done.hits);
-                let mut hits = hits.filter(|hit| hit.source == source && hit.patch == at);
-                let hit = hits.next().map(|hit| hit.range.clone());
-                let hit = hit.unwrap_or(patch.start..patch.end);
+                let hit = ranges.remove(&at).unwrap_or(patch.start..patch.end);
                 let owner = moves.iter().position(|one| {
                     one.source == source
                         && one.parts.iter().any(|part| {
