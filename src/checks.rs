@@ -401,7 +401,10 @@ impl MoveData {
         let unclear = self.missing_imports.iter().filter(|import| import.names.is_empty());
         let unclear: Vec<&str> = unclear.map(|import| import.statement.as_str()).collect();
         if !unclear.is_empty() {
-            notes.push(format!("only {path} has: {}", list(&unclear)));
+            notes.push(format!(
+                "{new_path} may need what only {path} has: {}",
+                list(&unclear)
+            ));
         }
         if !self.left_behind.is_empty() {
             notes.push(format!(

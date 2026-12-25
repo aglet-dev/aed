@@ -213,7 +213,7 @@ impl<'a> Code<'a> {
     fn is_part(&self, node: &Node) -> bool {
         let before = self.text[..node.start_byte()].trim_end();
         (before.ends_with('.') && !before.ends_with(".."))
-            || before.ends_with("->")
+            || (before.ends_with("->") && matches!(self.language, Language::C | Language::Cpp))
             || before.ends_with("::")
             || before.ends_with("&.")
             || node.parent().is_some_and(|parent| {

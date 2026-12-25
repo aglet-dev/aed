@@ -140,7 +140,7 @@ fn keep(request: &Request, data: &mut Data, work: Work) -> String {
         checked.is_err_and(|problem| is_barred(problem.code))
     };
     if data.problems.iter().any(|problem| is_barred(problem.code))
-        || batch.targets().any(is_barred_path)
+        || batch.targets().iter().any(|path| is_barred_path(path))
     {
         return String::new();
     }
@@ -201,9 +201,11 @@ fn keep(request: &Request, data: &mut Data, work: Work) -> String {
         let _ = match batch.keyword(*number) {
             // What a patch asks for, and aed does not do.
             Some("patch") => writeln!(lines, "{mark} drop {number}"),
-            Some(_) => {
+            Some(keyword) => {
                 let directive = batch.directive(*number).unwrap_or_default();
-                writeln!(lines, "{mark} edit {number}\n{mark} {directive}\n...")
+                // This one has no text.
+                let text = if keyword == "move" { "" } else { "\n..." };
+                writeln!(lines, "{mark} edit {number}\n{mark} {directive}{text}")
             }
             None => writeln!(lines, "{mark} edit {number}\n..."),
         };

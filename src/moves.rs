@@ -5,7 +5,7 @@
 //! files as they are. The text is made at the end, since other edits can change
 //! the code that is moved.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::Path;
 
@@ -55,6 +55,8 @@ struct Spot {
     range: Range<usize>,
     /// What the brackets of an empty type need behind the new lines.
     after: String,
+    /// The code goes between the brackets of an empty type in one line.
+    is_in_line: bool,
     indent: String,
     /// The type or module around it: first and last line, and the line where
     /// its signature ends.
@@ -92,16 +94,6 @@ impl Pending {
     }
 }
 
-/// Empty lines around a place, and what is behind them.
-struct Around {
-    above: usize,
-    below: usize,
-    /// Nothing else is above it in the file or in the type around it.
-    is_first: bool,
-    /// The same for what is below.
-    is_last: bool,
-}
-
 /// Code that is going to be moved, with the edits in it made.
 struct Content {
     lines: Body,
@@ -109,6 +101,12 @@ struct Content {
     /// For each of these edits its old index as a patch, and the lines, from 0,
     /// that its new text has here.
     edits: Vec<(usize, Option<Range<usize>>)>,
+}
+
+impl Content {
+    fn is_short(&self) -> bool {
+        self.lines.len() == 1
+    }
 }
 
 fn is_container(kind: Kind) -> bool {
@@ -335,7 +333,7 @@ impl<'a> Planner<'a> {
             .any(|sign| own.trim_start().starts_with(sign));
         if !is_blank(own) && !is_attribute {
             let own = own.trim();
-            return Some(format!("'{name}' is a part of '{own} ...'; {instead}"));
+            return Some(format!("'{name}' shares its first line with '{own}'; {instead}"));
         }
         let language = self.sources[source].parsed()?.language;
         if language == Language::Go && !own.is_empty() && symbol.depth == 0 {
@@ -451,6 +449,10 @@ impl<'a> Planner<'a> {
             let anchor = self.body_of(goal, found, anchor)?;
             return self.inside(goal, anchor);
         }
+        if std::ptr::eq(found, symbol) {
+            let message = format!("'{}' cannot go {before}itself", symbol.name);
+            return self.fail(goal, Problem::usage(message));
+        }
         let file = &self.sources[goal];
         let document = self.known(goal);
         let (parts, _) = self.parts(goal, found, anchor.line.is_some());
@@ -487,6 +489,7 @@ impl<'a> Planner<'a> {
             source: goal,
             range: at..at,
             after: String::new(),
+            is_in_line: false,
             indent: indent.to_owned(),
             around: outer.map(|outer| self.frame(goal, outer)),
             owner: self.owner_in(outer),
@@ -580,10 +583,11 @@ impl<'a> Planner<'a> {
             Some(more) if !more.is_empty() => indent.to_owned(),
             _ => format!("{outer_indent}{}", indent::unit_of(text)),
         };
-        let spot = |range: Range<usize>, after: String| Spot {
+        let spot = |range: Range<usize>, after: Option<&str>| Spot {
             source: goal,
             range,
-            after,
+            is_in_line: after.is_some(),
+            after: after.unwrap_or_default().to_owned(),
             indent: indent.clone(),
             around: Some((own, end)),
             owner: self.owner_in(Some(outer)),
@@ -594,17 +598,17 @@ impl<'a> Planner<'a> {
         if self.is_python(goal) {
             if own.1 > end {
                 let at = (last_start + last_line.len() + 1).min(text.len());
-                return Ok(spot(at..at, String::new()));
+                return Ok(spot(at..at, None));
             }
         } else if own.1 > first && is_closing(last_line) {
-            return Ok(spot(last_start..last_start, String::new()));
+            return Ok(spot(last_start..last_start, None));
         } else if let Some((before, between)) = last_line
             .rsplit_once('}')
             .and_then(|(before, _)| before.rsplit_once('{'))
             && is_blank(between)
         {
             let at = last_start + before.len() + 1;
-            return Ok(spot(at..at + between.len(), outer_indent.to_owned()));
+            return Ok(spot(at..at + between.len(), Some(outer_indent)));
         }
         let message = format!(
             "cannot tell where new lines would go in '{}', whose last line holds more than its end; use 'after' with the name of a member",
@@ -660,6 +664,7 @@ impl<'a> Planner<'a> {
             source: goal,
             range: at..at,
             after: String::new(),
+            is_in_line: false,
             indent: String::new(),
             around: None,
             owner: None,
@@ -727,32 +732,6 @@ impl<'a> Planner<'a> {
         Some(tree.with_comments_above(line + 1))
     }
 
-    /// Empty lines above and below some lines of a file.
-    fn surroundings(
-        &self,
-        source: usize,
-        range: &Range<usize>,
-        frame: Option<(Lines, usize)>,
-    ) -> Around {
-        let text = self.sources[source].text();
-        let above = text[..range.start].split_terminator('\n').rev();
-        let count = above.clone().take_while(|line| is_blank(line)).count();
-        let line = text[..range.start].matches('\n').count() - count;
-        // The line above belongs to the start of what is around it.
-        let is_opening = frame.is_some_and(|((_, _), signature)| {
-            line <= signature || above.clone().nth(count).is_some_and(|line| line.trim() == "{")
-        });
-        let below = text[range.end..].split_terminator('\n');
-        let below_count = below.clone().take_while(|line| is_blank(line)).count();
-        let next = below.clone().nth(below_count);
-        Around {
-            above: count,
-            below: below_count,
-            is_first: line == 0 || is_opening,
-            is_last: next.is_none_or(is_closing),
-        }
-    }
-
     /// Empty lines that a file has between its functions, or between things of
     /// one line each.
     fn gap(&self, source: usize, frame: Option<(Lines, usize)>, is_short: bool) -> Option<usize> {
@@ -815,6 +794,10 @@ impl<'a> Planner<'a> {
             }
         }
         if problems.len() > before {
+            // The patches of these are gone.
+            for done in &mut self.done {
+                done.hits.retain(|hit| hit.patch < TAKEN);
+            }
             return;
         }
         // Other problems can be the reason for this one.
@@ -824,23 +807,10 @@ impl<'a> Planner<'a> {
                 problems.extend(found.map(|problem| self.labelled(one.edit, problem)));
             }
         }
-        let gone: Vec<Vec<Range<usize>>> = moves.iter().map(|one| self.remove(one)).collect();
-        // One after the other where several go to the same place.
-        let mut order: Vec<usize> = (0..moves.len()).collect();
-        let place = |index: usize| (moves[index].spot.source, moves[index].spot.range.start);
-        order.sort_by_key(|index| (place(*index), *index));
+        let gone: Vec<Vec<Range<usize>>> = moves.iter().map(|one| self.gone(one)).collect();
         let mut places: Vec<(usize, usize, Range<usize>)> = Vec::new();
-        for (at, index) in order.iter().enumerate() {
-            let above = at.checked_sub(1).map(|at| order[at]);
-            let above = above.filter(|above| place(*above) == place(*index));
-            let is_last = order
-                .get(at + 1)
-                .is_none_or(|next| place(*next) != place(*index));
-            let above = above.map(|above| (&moves[above], &contents[above]));
-            let (patch, lines) = self.insert(&moves[*index], &contents[*index], above, is_last);
-            let source = moves[*index].spot.source;
-            self.patches[source].push(patch);
-            places.push((*index, self.patches[source].len() - 1, lines));
+        for source in 0..self.sources.len() {
+            places.extend(self.arrange(source, &moves, &contents));
         }
         places.sort_by_key(|(index, _, _)| *index);
         let mut targets: HashMap<(usize, usize), (usize, MovedTo)> = HashMap::new();
@@ -1122,46 +1092,21 @@ impl<'a> Planner<'a> {
         Some(Problem::usage(message).in_file(&file.shown))
     }
 
-    /// Takes the code away from its old place. Returns the lines, from 0, that
-    /// are gone.
-    fn remove(&mut self, one: &Pending) -> Vec<Range<usize>> {
-        let document = self.known(one.source);
-        let text = document.text();
+    /// The old lines of a move, from 0, with the empty ones around them.
+    fn gone(&mut self, one: &Pending) -> Vec<Range<usize>> {
+        let lines: Vec<&str> = self.sources[one.source].text().lines().collect();
         let mut gone = Vec::new();
-        for part in &one.parts {
-            let range = self.whole(one.source, *part);
-            let around = self.surroundings(one.source, &range, one.around);
-            // As many empty lines stay as there were on the side with more. None
-            // stay next to the bracket of a type, nor at the start of a file.
-            let (above, below) = match (around.is_first, around.is_last) {
-                (_, true) => (around.above, 0),
-                (true, false) => (0, around.below),
-                (false, false) => (0, around.above.min(around.below)),
-            };
-            let (mut start, mut end) = (range.start, range.end);
-            for _ in 0..above {
-                start = document.line_start(start - 1);
-            }
-            for _ in 0..below {
-                end = (document.line_stop(end) + 1).min(text.len());
-            }
-            let first = document.line_of(start) - 1;
-            gone.push(first..first + text[start..end].matches('\n').count());
-            self.patches[one.source].push(Patch {
-                start,
-                end,
-                new: String::new(),
-                edit: one.edit,
-            });
+        for (start, end) in &one.parts {
+            let above = lines[..start - 1].iter().rev();
+            let above = above.take_while(|line| is_blank(line)).count();
+            let below = lines[*end..].iter().take_while(|line| is_blank(line));
+            let below = below.count();
+            gone.push(start - 1 - above..end + below);
+            let next = lines.get(end + below);
             if let Some(((outer, _), signature)) = one.around
                 && self.is_python(one.source)
-                && around.is_first
-                && document.line_start(start) > 0
-                && document.line_of(start) - 1 <= signature
-                && text[end..]
-                    .lines()
-                    .find(|line| !is_blank(line))
-                    .is_none_or(|next| indent_of(next).len() < one.indent.len())
+                && start - 1 - above <= signature
+                && next.is_none_or(|next| indent_of(next).len() < one.indent.len())
             {
                 self.warnings.push(format!(
                     "edit {}: nothing is left in the class at line {outer} of {}; Python needs a 'pass' there",
@@ -1172,90 +1117,237 @@ impl<'a> Planner<'a> {
         gone
     }
 
-    /// The patch that writes the code, and its lines in the new text of the
-    /// patch, from 0. `above` is what goes to the same place before it.
-    fn insert(
-        &self,
-        one: &Pending,
-        content: &Content,
-        above: Option<(&Pending, &Content)>,
-        is_last: bool,
-    ) -> (Patch, Range<usize>) {
-        let spot = &one.spot;
-        let goal = spot.source;
-        let is_short = |content: &Content| content.lines.len() == 1;
-        let is_value = |kind: Kind| matches!(kind, Kind::Const | Kind::Static | Kind::Variable);
+    /// Empty lines between moved code and what stands next to it.
+    fn needed(&self, one: &Pending, content: &Content, has_short_neighbor: bool) -> usize {
+        let goal = one.spot.source;
+        let around = one.spot.around;
+        let is_short = content.is_short();
+        let is_value = matches!(one.kind, Kind::Const | Kind::Static | Kind::Variable);
         // Between two things of one line each, there can be none.
-        let needed = |has_short_neighbor: bool| {
-            if has_short_neighbor && is_short(content) {
-                let gap = self.gap(goal, spot.around, true);
-                let gap = gap.or_else(|| self.gap(one.source, one.around, true));
-                if let Some(gap) = gap.or(is_value(one.kind).then_some(0)) {
-                    return gap;
-                }
+        if has_short_neighbor && is_short {
+            let gap = self.gap(goal, around, true);
+            let gap = gap.or_else(|| self.gap(one.source, one.around, true));
+            if let Some(gap) = gap.or(is_value.then_some(0)) {
+                return gap;
             }
-            let is_outer_python = spot.around.is_none()
-                && self.sources[one.source]
-                    .parsed()
-                    .is_some_and(|parsed| parsed.language == Language::Python);
-            let gap = self.gap(goal, spot.around, false);
-            let gap = gap.or_else(|| {
-                let is_alike = one.around.is_some() == spot.around.is_some();
-                self.gap(one.source, one.around, false).filter(|_| is_alike)
+        }
+        let gap = self.gap(goal, around, false).or_else(|| {
+            let is_alike = one.around.is_some() == around.is_some();
+            self.gap(one.source, one.around, false).filter(|_| is_alike)
+        });
+        let usual = if around.is_none() && self.is_python(one.source) { 2 } else { 1 };
+        gap.unwrap_or(usual).max(usize::from(!is_short))
+    }
+
+    /// Makes the patches of one file, for the code that goes away and for that
+    /// which comes. Returns for each move that ends here its number, that of its
+    /// patch, and its lines in the new text of the patch, from 0.
+    fn arrange(
+        &mut self,
+        source: usize,
+        moves: &[Pending],
+        contents: &[Content],
+    ) -> Vec<(usize, usize, Range<usize>)> {
+        let file = &self.sources[source];
+        let text = file.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut starts: Vec<usize> = text.match_indices('\n').map(|(at, _)| at + 1).collect();
+        starts.insert(0, 0);
+        let line_of = |at: usize| starts.partition_point(|start| *start < at);
+        // Which edit takes a line away.
+        let mut taken: Vec<Option<usize>> = vec![None; lines.len()];
+        let mut runs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for one in moves.iter().filter(|one| one.source == source) {
+            for (start, end) in &one.parts {
+                taken[start - 1..*end].fill(Some(one.edit));
+            }
+        }
+        let is_free = |line: usize| {
+            let line = lines.get(line).zip(taken.get(line));
+            line.is_some_and(|(line, taken)| taken.is_some() || is_blank(line))
+        };
+        let run_at = |line: usize| {
+            let (mut start, mut end) = (line, line);
+            while start > 0 && is_free(start - 1) {
+                start -= 1;
+            }
+            while is_free(end) {
+                end += 1;
+            }
+            (start, end)
+        };
+        for one in moves.iter().filter(|one| one.source == source) {
+            runs.extend(one.parts.iter().map(|(start, _)| run_at(start - 1)));
+        }
+        let mut coming: Vec<(usize, usize)> = Vec::new();
+        let mut made: Vec<(usize, Patch, Range<usize>)> = Vec::new();
+        let mut brackets: Vec<usize> = Vec::new();
+        for (index, one) in moves.iter().enumerate().filter(|(_, one)| one.spot.source == source) {
+            if one.spot.is_in_line {
+                brackets.push(index);
+            } else {
+                let line = line_of(one.spot.range.start);
+                runs.insert(run_at(line));
+                coming.push((line, index));
+            }
+        }
+        coming.sort_unstable();
+        let mut patches: Vec<Patch> = Vec::new();
+        for (start, end) in runs {
+            let here = coming.iter().filter(|(line, _)| (start..=end).contains(line));
+            let here: Vec<(usize, usize)> = here.copied().collect();
+            let frames = moves.iter().flat_map(|one| {
+                let old = one.around.filter(|_| one.source == source);
+                let new = one.spot.around.filter(|_| one.spot.source == source);
+                [old, new].into_iter().flatten()
             });
-            gap.unwrap_or(if is_outer_python { 2 } else { 1 })
-                .max(usize::from(!is_short(content)))
-        };
-        let file = &self.sources[goal];
-        let around = self.surroundings(goal, &spot.range, spot.around);
-        let is_line = |line: Option<usize>| {
-            let of = |symbol: &Symbol| symbol.start == symbol.end && Some(symbol.start) == line;
-            file.symbols().any(of)
-        };
-        let line = file.text()[..spot.range.start].matches('\n').count();
-        let is_bracket = !spot.after.is_empty() || !spot.range.is_empty() || {
-            let text = file.text();
-            spot.range.start > 0 && text.as_bytes().get(spot.range.start - 1) == Some(&b'{')
-        };
-        let mut start = spot.range.start;
-        let lead = match above {
-            Some((_, above)) => {
-                start = spot.range.end;
-                needed(is_short(above))
-            }
-            None if is_bracket => 0,
-            // A new file, for which an edit gives the first lines.
-            None if file.document.is_none() => {
-                let first = self.patches[goal].first().map_or("", |patch| &patch.new);
-                let have = first.lines().rev().take_while(|line| is_blank(line)).count();
-                match first.trim().is_empty() {
-                    true => 0,
-                    false => needed(false).saturating_sub(have),
+            // The line above belongs to the start of what is around the code.
+            let is_opened = |((first, last), signature): (Lines, usize)| {
+                (first..=last).contains(&start) && start <= signature
+            };
+            let is_bracket = start > 0 && lines[start - 1].trim() == "{";
+            let is_first = start == 0 || is_bracket || frames.into_iter().any(is_opened);
+            let is_last = lines.get(end).is_none_or(|line| is_closing(line));
+            let has_taken = |lines: &Range<usize>| taken[lines.clone()].iter().any(Option::is_some);
+            // Empty lines at the start and at the end of some lines.
+            let blank = |lines: &Range<usize>| {
+                let is_empty = |line: &usize| taken[*line].is_none();
+                (
+                    lines.clone().take_while(is_empty).count(),
+                    lines.clone().rev().take_while(is_empty).count(),
+                )
+            };
+            let is_short = |line: Option<usize>| {
+                let is_one = |symbol: &Symbol| symbol.start == symbol.end && Some(symbol.start) == line;
+                file.symbols().any(is_one)
+            };
+            // How many empty lines are to be left of these.
+            let mut parts: Vec<(Range<usize>, usize)> = Vec::new();
+            let Some((first, last)) = here.first().zip(here.last()) else {
+                let all = start..end;
+                let (above, below) = blank(&all);
+                // As many as on the side with more, but none next to a bracket.
+                let mut longest = 0;
+                let mut count = 0;
+                for line in all.clone() {
+                    count = if taken[line].is_none() { count + 1 } else { 0 };
+                    longest = longest.max(count);
                 }
+                let count = match (is_first, is_last) {
+                    (_, true) => below,
+                    (true, false) => above,
+                    (false, false) => longest,
+                };
+                patches.extend(self.shortened(&starts, &taken, all, count).0);
+                continue;
+            };
+            let needed = |index: usize, is_short| self.needed(&moves[index], &contents[index], is_short);
+            let above = start..first.0;
+            let have = blank(&above).1;
+            parts.push((
+                above.clone(),
+                match is_first {
+                    true if has_taken(&above) => 0,
+                    true => have,
+                    false => needed(first.1, is_short(Some(start))).max(have),
+                },
+            ));
+            for pair in here.windows(2) {
+                let count = needed(pair[1].1, contents[pair[0].1].is_short());
+                parts.push((pair[0].0..pair[1].0, count));
             }
-            None if around.is_first => 0,
-            None => needed(is_line(line.checked_sub(around.above))).saturating_sub(around.above),
+            let below = last.0..end;
+            let (have, rest) = blank(&below);
+            parts.push((
+                below.clone(),
+                match is_last {
+                    true => rest,
+                    false => needed(last.1, is_short(Some(end + 1))).max(have),
+                },
+            ));
+            let mut more = Vec::new();
+            for (lines, count) in parts {
+                let (patch, missing) = self.shortened(&starts, &taken, lines, count);
+                patches.extend(patch);
+                more.push(missing);
+            }
+            for (number, (line, index)) in here.iter().enumerate() {
+                let (before, content) = (more[number], &contents[*index]);
+                let after = if number + 1 == here.len() { more[number + 1] } else { 0 };
+                let at = starts.get(*line).copied().unwrap_or(text.len()).min(text.len());
+                let new = "\n".repeat(before) + &content.lines.join("\n") + "\n" + &"\n".repeat(after);
+                let patch = Patch {
+                    start: at,
+                    end: at,
+                    new,
+                    edit: moves[*index].edit,
+                };
+                made.push((*index, patch, before..before + content.lines.len()));
+            }
+        }
+        for (number, index) in brackets.iter().enumerate() {
+            let (one, content) = (&moves[*index], &contents[*index]);
+            let spot = &one.spot;
+            let is_same = |other: Option<&usize>| {
+                other.is_some_and(|other| moves[*other].spot.range == spot.range)
+            };
+            let above = number.checked_sub(1).and_then(|above| brackets.get(above));
+            let (start, before) = match above.filter(|above| is_same(Some(above))) {
+                Some(above) => (spot.range.end, self.needed(one, content, contents[*above].is_short())),
+                None => (spot.range.start, 1),
+            };
+            let after = if is_same(brackets.get(number + 1)) { "" } else { &spot.after };
+            let patch = Patch {
+                start,
+                end: spot.range.end,
+                new: "\n".repeat(before) + &content.lines.join("\n") + "\n" + after,
+                edit: one.edit,
+            };
+            made.push((*index, patch, before..before + content.lines.len()));
+        }
+        // A new file, for which an edit can give the first lines.
+        if file.document.is_none() && let Some((index, patch, lines)) = made.first_mut() {
+            let first = self.patches[source].first().map_or("", |patch| &patch.new);
+            if !first.trim().is_empty() {
+                let have = first.lines().rev().take_while(|line| is_blank(line)).count();
+                let needed = self.needed(&moves[*index], &contents[*index], false);
+                let more = needed.saturating_sub(have);
+                patch.new.insert_str(0, &"\n".repeat(more));
+                *lines = lines.start + more..lines.end + more;
+            }
+        }
+        self.patches[source].extend(patches);
+        let mut places = Vec::new();
+        for (index, patch, lines) in made {
+            self.patches[source].push(patch);
+            places.push((index, self.patches[source].len() - 1, lines));
+        }
+        places
+    }
+
+    /// Takes away what is moved out of these lines, all others of which are
+    /// empty, and leaves so many empty ones. Returns how many there are too few.
+    fn shortened(
+        &self,
+        starts: &[usize],
+        taken: &[Option<usize>],
+        lines: Range<usize>,
+        count: usize,
+    ) -> (Option<Patch>, usize) {
+        let Some(edit) = taken[lines.clone()].iter().flatten().next() else {
+            return (None, count.saturating_sub(lines.len()));
         };
-        let tail = match is_last && !around.is_last && !is_bracket {
-            true => needed(is_line(Some(line + around.below + 1))).saturating_sub(around.below),
-            false => 0,
-        };
-        let opening = if is_bracket && above.is_none() { "\n" } else { "" };
-        let closing = if is_bracket && is_last { spot.after.as_str() } else { "" };
-        let new = format!(
-            "{opening}{}{}\n{}{closing}",
-            "\n".repeat(lead),
-            content.lines.join("\n"),
-            "\n".repeat(tail),
-        );
-        let first = opening.len() + lead;
+        let is_empty = |line: &usize| taken[*line].is_none();
+        let above = lines.clone().take_while(is_empty).count().min(count);
+        let below = lines.clone().rev().take_while(is_empty).count();
+        let below = below.min(count - above);
         let patch = Patch {
-            start,
-            end: spot.range.end,
-            new,
-            edit: one.edit,
+            start: starts[lines.start + above],
+            end: starts[lines.end - below],
+            new: String::new(),
+            edit: *edit,
         };
-        (patch, first..first + content.lines.len())
+        (Some(patch), count - above - below)
     }
 
     /// A problem with the number and the line of an edit.
