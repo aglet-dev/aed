@@ -66,6 +66,17 @@ pub struct Candidate {
     pub symbol: Option<String>,
 }
 
+/// What the file has where the text was expected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Excerpt {
+    pub start: usize,
+    pub end: usize,
+    /// The lines, without the last line break.
+    pub text: String,
+    /// Not all lines of the place, or not all of a line.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
     /// Number of the edit in the input, from 1.
@@ -76,6 +87,8 @@ pub struct Problem {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nearest: Option<Nearest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<Excerpt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidates: Option<Vec<Candidate>>,
     /// The keyword of the edit.
@@ -92,6 +105,7 @@ impl Problem {
             code,
             message: message.into(),
             nearest: None,
+            excerpt: None,
             candidates: None,
             op: None,
         }
@@ -110,12 +124,28 @@ impl Problem {
         self
     }
 
+    pub fn of_edit(mut self, index: usize) -> Self {
+        self.edit = Some(index);
+        self
+    }
+
     pub fn in_file(mut self, path: &str) -> Self {
         self.path = Some(path.to_owned());
         self
     }
 }
 
+impl fmt::Display for Excerpt {
+    /// The lines with their numbers, as `ard read` prints them.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, line) in self.text.split('\n').enumerate() {
+            writeln!(f, "{:>4} | {line}", self.start + index)?;
+        }
+        Ok(())
+    }
+}
+
+/// The message on one line, without the excerpt.
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.edit, self.input_line) {

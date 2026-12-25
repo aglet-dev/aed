@@ -55,7 +55,11 @@ fn edit(name: &str, before: &[u8], input: &str) -> Result<Vec<u8>, String> {
         let problems = problems.iter().map(ToString::to_string);
         problems.collect::<Vec<_>>().join("\n")
     };
-    let edits = parse(input, "@@").map_err(show)?;
+    let found = parse(input, "@@");
+    if !found.problems.is_empty() {
+        return Err(show(found.problems));
+    }
+    let edits = found.edits;
     let sources = [source];
     let plan = plan(&sources, &edits).map_err(show)?;
     let document = sources[0].document.as_ref().unwrap();

@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION,
-    ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_REMOVE_REPLACED, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_REMOVE_REPLACED, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK,
@@ -46,8 +46,9 @@ pub fn is_passing(error: &io::Error, path: &Path) -> bool {
     match code {
         ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED => !path.is_dir(),
         // Another aed can end and the next one begin between two looks, so one
-        // is not enough.
-        ERROR_FILE_NOT_FOUND => (0..5).any(|_| {
+        // is not enough. The second error is that of a file that is deleted
+        // while the system looks up its name.
+        ERROR_FILE_NOT_FOUND | ERROR_BAD_PATHNAME => (0..5).any(|_| {
             let is_there = is_there_or_replaced(path);
             if !is_there {
                 std::thread::sleep(Duration::from_millis(2));
@@ -163,10 +164,19 @@ pub fn back_up(_path: &Path, backup: &Path) -> io::Result<bool> {
 }
 
 pub fn replace(path: &Path, new: &Path, backup: Option<&Path>) -> io::Result<()> {
-    // Programs that search for viruses open new files for a moment.
+    with_patience(|| replace_once(path, new, backup))
+}
+
+/// Takes a file away, to a name that is not in use.
+pub fn move_away(path: &Path, to: &Path) -> io::Result<()> {
+    with_patience(|| move_file(path, to, 0))
+}
+
+/// Programs that search for viruses open new files for a moment.
+fn with_patience(step: impl Fn() -> io::Result<()>) -> io::Result<()> {
     const TRIES: u32 = 20;
     for _ in 1..TRIES {
-        let result = replace_once(path, new, backup);
+        let result = step();
         let code = result.as_ref().err().and_then(io::Error::raw_os_error);
         let is_passing = matches!(
             code.unwrap_or_default() as u32,
@@ -177,7 +187,7 @@ pub fn replace(path: &Path, new: &Path, backup: Option<&Path>) -> io::Result<()>
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    replace_once(path, new, backup)
+    step()
 }
 
 fn replace_once(path: &Path, new: &Path, backup: Option<&Path>) -> io::Result<()> {

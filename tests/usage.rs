@@ -33,7 +33,7 @@ fn sessions_are_counted() {
             true,
         ),
         ("aed --root .. apply x <<'AED'\n@@ append\nx\nAED", false),
-        ("aed apply x <<'AED'\n@@ append\ny\nAED", true),
+        ("aed retry k3f9m x <<'AED'\n@@ edit 1\n@@ append\nAED", true),
         ("aed replace a b x", false),
         (
             "python3 - <<'EOF'\np='x'; s=open(p).read()\nopen(p, 'w').write(s.replace('a', 'b'))\nEOF",

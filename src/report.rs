@@ -1,18 +1,16 @@
 //! Prints what was done, short enough for an agent.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use ard::budget::clip_line;
-use ard::syntax::{self, Symbol};
+use ard::syntax::{self as code, Symbol};
 use serde::Serialize;
 
 use crate::change::{Change, Run};
 use crate::plan::{innermost, plural};
-use crate::problem::{Code, Problem};
+use crate::problem::{Code, Excerpt, Problem};
+use crate::syntax::SyntaxError;
 
 /// Version of the JSON output. Within one version, fields are only added.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -28,13 +26,14 @@ const MAX_FILES: usize = 100;
 pub const MAX_HITS: usize = 20;
 /// Finding the function of a change takes too long in larger files.
 const MAX_PARSED: usize = 1024 * 1024;
-const KEEP_PATCHES: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Created,
     Modified,
+    /// By `aed undo`, if the change had made the file.
+    Deleted,
     Unchanged,
 }
 
@@ -88,6 +87,9 @@ pub struct EditData {
     /// The first ones.
     pub hits: Vec<HitData>,
     pub total_hits: usize,
+    /// Only the indentation of the old text was different, and the new text got
+    /// that of the file.
+    pub indentation_adjusted: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -100,6 +102,13 @@ pub struct Data {
     pub warnings: Vec<String>,
     /// The complete diff, if some of it was left out.
     pub diff_file: Option<String>,
+    /// Those that the change has brought.
+    pub syntax_errors: Vec<SyntaxError>,
+    /// The command that takes the change back.
+    pub undo: Option<Vec<String>>,
+    /// The command that takes corrections of the edits, which were kept. They
+    /// go to its standard input.
+    pub retry: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -197,6 +206,8 @@ pub fn body(changes: &[Change], notes: &[String], max_chars: usize) -> Body {
         }
         let counts = if change.is_new {
             format!("new file, +{}", change.added())
+        } else if change.is_deleted {
+            format!("deleted, -{}", change.removed())
         } else if change.runs.is_empty() {
             "unchanged".to_owned()
         } else {
@@ -234,27 +245,29 @@ pub fn body(changes: &[Change], notes: &[String], max_chars: usize) -> Body {
 }
 
 /// The functions and types of a file before and after.
-struct Symbols {
+struct Symbols<'a> {
     old: Vec<Symbol>,
-    new: Vec<Symbol>,
+    new: &'a [Symbol],
 }
 
-impl Symbols {
-    fn of(change: &Change) -> Self {
-        let parse = |text: &str, is_needed: bool| {
-            if !is_needed || change.is_new || text.len() > MAX_PARSED {
-                return Vec::new();
-            }
-            let parsed = syntax::parse_text(Path::new(&change.shown), text);
-            parsed.map_or(Vec::new(), |parsed| parsed.symbols)
-        };
+impl<'a> Symbols<'a> {
+    fn of(change: &'a Change) -> Self {
+        let is_small = change.old_text.len().max(change.new_text.len()) <= MAX_PARSED;
+        let is_needed = is_small && !change.is_new && !change.is_deleted;
         let is_deletion = |run: &Run| run.new.is_empty();
+        let old = if is_needed && change.runs.iter().any(is_deletion) {
+            code::parse_text(Path::new(&change.shown), &change.old_text).ok()
+        } else {
+            None
+        };
+        let new = if is_needed && change.runs.iter().any(|run| !is_deletion(run)) {
+            change.new_parsed()
+        } else {
+            None
+        };
         Self {
-            old: parse(&change.old_text, change.runs.iter().any(is_deletion)),
-            new: parse(
-                &change.new_text,
-                change.runs.iter().any(|run| !is_deletion(run)),
-            ),
+            old: old.map_or(Vec::new(), |parsed| parsed.symbols),
+            new: new.map_or(&[], |parsed| &parsed.symbols),
         }
     }
 
@@ -263,7 +276,7 @@ impl Symbols {
         let symbol = if run.new.is_empty() {
             innermost(&self.old, run.old.start + 1)
         } else {
-            innermost(&self.new, run.new.start + 1)
+            innermost(self.new, run.new.start + 1)
         };
         symbol.map_or(String::new(), |symbol| {
             format!("{} {}", symbol.kind.name(), clip_line(&symbol.name, 200))
@@ -303,6 +316,50 @@ fn slice<'a>(text: &'a str, lines: &std::ops::Range<usize>) -> Vec<&'a str> {
     all.take(lines.len()).collect()
 }
 
+/// Lines of a file for a problem. Of many, only those around `line` are shown.
+pub fn excerpt(lines: &[&str], (start, end): (usize, usize), line: usize) -> Excerpt {
+    const MAX_LINES: usize = 30;
+    const BEFORE: usize = 5;
+    let is_long = end + 1 - start > MAX_LINES;
+    let from = if is_long {
+        line.saturating_sub(BEFORE)
+            .clamp(start, end + 1 - MAX_LINES)
+    } else {
+        start
+    };
+    let to = if is_long { from + MAX_LINES - 1 } else { end };
+    let mut truncated = is_long;
+    let shown = lines[from - 1..to].iter().map(|line| {
+        truncated |= line.chars().count() > MAX_LINE;
+        clip_line(line, MAX_LINE).to_string()
+    });
+    Excerpt {
+        start: from,
+        end: to,
+        text: shown.collect::<Vec<_>>().join("\n"),
+        truncated,
+    }
+}
+
+/// Leaves out what would be too much, all problems together.
+pub fn limit_excerpts(problems: &mut [Problem], max_chars: usize) {
+    let mut left = max_chars;
+    let mut shown: Vec<(Option<String>, usize, usize)> = Vec::new();
+    for problem in problems {
+        let Some(excerpt) = &problem.excerpt else {
+            continue;
+        };
+        let place = (problem.path.clone(), excerpt.start, excerpt.end);
+        let length = excerpt.text.chars().count();
+        if length > left || shown.contains(&place) {
+            problem.excerpt = None;
+            continue;
+        }
+        left -= length;
+        shown.push(place);
+    }
+}
+
 /// A line, or the part of a long one around the first difference.
 fn window(line: &str, other: Option<&str>) -> (String, bool) {
     let total = line.chars().count();
@@ -324,67 +381,6 @@ fn window(line: &str, other: Option<&str>) -> (String, bool) {
         start => format!("[truncated {start} chars] ..."),
     };
     (format!("{before}{shown}"), true)
-}
-
-/// Writes the complete diff where only the user can read it.
-pub fn save_patch(patch: &[u8]) -> io::Result<PathBuf> {
-    let directory = private_directory()?;
-    clean_up(&directory);
-    let time = SystemTime::now().duration_since(UNIX_EPOCH);
-    let time = time.map_or(0, |time| time.as_millis());
-    let path = directory.join(format!("{time:x}-{:x}.diff", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&path)?.write_all(patch)?;
-    Ok(path)
-}
-
-#[cfg(unix)]
-fn private_directory() -> io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    // SAFETY: the call cannot fail.
-    let user = unsafe { libc::getuid() };
-    let path = std::env::temp_dir().join(format!("aed-{user}"));
-    match fs::DirBuilder::new().mode(0o700).create(&path) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-        _ => {}
-    }
-    // Someone else could have made it, to read what is written there.
-    let found = fs::symlink_metadata(&path)?;
-    if !found.is_dir() || found.uid() != user || found.mode() & 0o077 != 0 {
-        return Err(io::Error::other(format!(
-            "{} does not belong to this user alone",
-            path.display()
-        )));
-    }
-    Ok(path)
-}
-
-/// The directory for temporary files belongs to the user on Windows.
-#[cfg(windows)]
-fn private_directory() -> io::Result<PathBuf> {
-    let path = std::env::temp_dir().join("aed");
-    fs::create_dir_all(&path)?;
-    Ok(path)
-}
-
-fn clean_up(directory: &Path) {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        let is_ours = path
-            .extension()
-            .is_some_and(|extension| extension == "diff");
-        let age = entry.metadata().and_then(|metadata| metadata.modified());
-        let age = age.ok().and_then(|time| time.elapsed().ok());
-        if is_ours && age.is_some_and(|age| age > KEEP_PATCHES) {
-            let _ = fs::remove_file(path);
-        }
-    }
 }
 
 #[cfg(test)]

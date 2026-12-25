@@ -232,6 +232,11 @@ pub fn replace(path: &Path, new: &Path, _backup: Option<&Path>) -> io::Result<()
     fs::rename(new, path)
 }
 
+/// Takes a file away, to a name that is not in use.
+pub fn move_away(path: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(path, to)
+}
+
 /// Fails if there is something at `path`.
 pub fn place_new(new: &Path, path: &Path) -> io::Result<()> {
     match fs::hard_link(new, path) {

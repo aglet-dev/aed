@@ -135,12 +135,13 @@ impl Locked {
     }
 }
 
-/// The new content of a file. `before` is `None` for a new file.
+/// The new content of a file. `before` is `None` for a new file, and `after` for
+/// one that is deleted.
 #[derive(Debug, Clone, Copy)]
 pub struct Change<'a> {
     pub path: &'a Path,
     pub before: Option<&'a [u8]>,
-    pub after: &'a [u8],
+    pub after: Option<&'a [u8]>,
 }
 
 /// What became of a file.
@@ -238,10 +239,16 @@ pub fn write(changes: &[Change], others: &[(&Path, &[u8])], hook: Hook) -> Resul
     }
     for (index, change) in changes.iter().enumerate() {
         let one = &prepared[index];
-        let new = one.new.as_deref().expect("it was prepared");
-        let result = hook(Step::Replace(index)).and_then(|()| match change.before {
-            Some(_) => system::replace(change.path, new, one.backup.as_deref()),
-            None => system::place_new(new, change.path),
+        let result = hook(Step::Replace(index)).and_then(|()| {
+            match (one.new.as_deref(), change.before) {
+                (Some(new), Some(_)) => system::replace(change.path, new, one.backup.as_deref()),
+                (Some(new), None) => system::place_new(new, change.path),
+                // The backup is the file itself from here on.
+                (None, _) => {
+                    let backup = one.backup.as_deref().expect("it was prepared");
+                    system::move_away(change.path, backup)
+                }
+            }
         });
         let result = result.and_then(|()| match hook(Step::Replaced(index)) {
             Ok(()) => Ok(()),
@@ -291,6 +298,11 @@ fn prepare(
     directories: &mut Vec<PathBuf>,
     hook: Hook,
 ) -> io::Result<()> {
+    let Some(after) = change.after else {
+        system::check_replaceable(change.path)?;
+        prepared.backup = Some(beside(change.path, BACKUP));
+        return Ok(());
+    };
     let parent = change.path.parent().unwrap_or(Path::new("."));
     if change.before.is_none() {
         make_directories(parent, directories)?;
@@ -302,7 +314,7 @@ fn prepare(
     let mut file = system::create(&path, change.before.is_some())?;
     prepared.new = Some(path.clone());
     hook(Step::Fill(index))?;
-    file.write_all(change.after)?;
+    file.write_all(after)?;
     if change.before.is_some() {
         hook(Step::CopyMetadata(index))?;
         system::copy_metadata(change.path, &file)?;
@@ -371,7 +383,11 @@ fn changed_since(changes: &[Change], others: &[(&Path, &[u8])]) -> Vec<usize> {
 /// Takes back one file, unless someone else has changed it since.
 fn restore(index: usize, change: &Change, prepared: &Prepared, hook: Hook) -> Outcome {
     let result = hook(Step::Restore(index)).and_then(|()| {
-        if fs::read(change.path)? != change.after {
+        let is_ours = match change.after {
+            Some(after) => fs::read(change.path)? == after,
+            None => fs::symlink_metadata(change.path).is_err(),
+        };
+        if !is_ours {
             return Err(io::Error::other(
                 "another program has changed it in the meantime",
             ));

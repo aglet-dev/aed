@@ -253,7 +253,7 @@ pub fn plain(path: &Path) -> PathBuf {
 }
 
 /// The first line that says that the file is generated, within the first five.
-fn marked_line(head: &str) -> Option<usize> {
+pub fn marked_line(head: &str) -> Option<usize> {
     // Spelled in two parts, so that this file is not taken for one.
     let mark = concat!("@", "generated");
     let is_marked = |line: &str| {

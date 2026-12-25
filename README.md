@@ -16,7 +16,7 @@ use std::io;
 @@ insert
 use limits::Limits;
 AED
-applied 2 edits in 2 files, +2 -1
+applied 2 edits in 2 files, +2 -1 (undo: k3f9m)
 src/limits.rs | +1 -1
 @@ method Limits::admits
   13 -         lines < self.lines
@@ -29,7 +29,9 @@ src/main.rs | +1 -0
   regular expression.
 - **It is checked before anything is written.** Each text has to be there exactly once, or
   as often as you say. If one edit does not fit, no file changes, and all problems are
-  listed at once, each with the nearest place in the file.
+  listed at once, each with what the file has there.
+- **A mistake costs little.** `aed retry` takes only the edit that did not fit, and
+  `aed undo` takes a change back. A change that breaks the syntax gets a warning.
 - **All files change, or none.** If writing fails, what was written is put back.
 - **The rest of a file stays as it is**, byte by byte: line breaks, encoding, byte order
   mark, the end of the file, permissions, owner and access lists.
@@ -58,7 +60,7 @@ There is also a `x86_64-unknown-linux-gnu` package. It needs glibc 2.39, as in U
 On Linux and macOS:
 
 ```sh
-version=0.1.0
+version=0.2.0
 target=x86_64-unknown-linux-musl   # or the one for your Mac
 url=https://github.com/aglet-dev/aed/releases/download/v$version
 curl -fLO "$url/aed-$version-$target.tar.gz"
@@ -70,7 +72,7 @@ mkdir -p ~/.local/bin
 mv "aed-$version-$target/aed" ~/.local/bin/
 ```
 
-On Windows, compare the output of `Get-FileHash aed-0.1.0-x86_64-pc-windows-msvc.zip` with
+On Windows, compare the output of `Get-FileHash aed-0.2.0-x86_64-pc-windows-msvc.zip` with
 the line in `SHA256SUMS`, unpack the file and move `aed.exe` to a directory on `PATH`.
 
 `~/.local/bin` has to be on `PATH`. If `aed --version` is not found, add
@@ -111,21 +113,27 @@ Edit files with `aed`, not python or `sed -i`. No need to read the file first.
   exact old text
   @@ with
   new text
+  @@ file b.rs
+  @@ symbol Reader::open
+  all of the new code of this function
   AED
 
-Each edit must match exactly once; `@@ replace 5` or `@@ replace all` for more.
-Nothing is written unless every edit matches. One short change:
-`aed replace 'old' 'new' file`. Run `aed --help` once for the other edits.
+Each edit must match exactly once. `@@ replace in Reader::open` looks only there,
+and `@@ replace all` changes every match.
+Nothing is written unless every edit matches. If it fails, do not send all of it
+again: run the `aed retry` command that it prints, with only the correction.
+One short change: `aed replace 'old' 'new' file`. Run `aed --help` once for the
+other edits and for `aed undo`.
 ````
 
-The files that can change are all in the first line of the command, so that whoever
-approves it sees them. In Claude Code, these rules also match commands with a heredoc of
+The files that can change are all in the first line of the command, for `retry` and `undo`
+as well, so that whoever approves it sees them. In Claude Code, these rules also match commands with a heredoc of
 many lines:
 
 | Rule | Effect |
 | :-- | :-- |
 | `Bash(aed diff *)` | Allows previews, which change nothing |
-| `Bash(aed apply *)`, `Bash(aed replace *)` | Allow or ask for changes |
+| `Bash(aed apply *)`, `Bash(aed replace *)`, `Bash(aed retry *)`, `Bash(aed undo *)` | Allow or ask for changes |
 
 **Rules that deny `Edit` for a file do not hold for `aed`**, nor for `python` or any other
 program. If you protect files that way, add a `Bash` rule or a hook.
@@ -140,6 +148,7 @@ one are its text.
 | `@@ replace` | Old text, `@@ with`, new text. Can be a part of a line |
 | `@@ delete` | Text to delete. Whole lines go without leaving an empty one |
 | `@@ before`, `@@ after` | Text to find, `@@ insert`, whole lines to put above or below it |
+| `@@ symbol Reader::open` | All of the new code of a function or type, in place of the old one |
 | `@@ block` | First lines, `@@ to`, last lines, `@@ with`, new text |
 | `@@ regex` | [Pattern](https://docs.rs/regex/latest/regex/#syntax), `@@ with`, new text with `$1` or `${1}` for a group. `${name}` is plain text |
 | `@@ lines 42-97` | Old text of these lines, `@@ with`, new text. The first lines, `@@ to` and the last ones are enough |
@@ -164,6 +173,10 @@ one are its text.
 - **All edits are matched against the file as it was.** Their order does not matter, line
   numbers stay valid, and no edit finds what another one wrote. Two that change the same
   text are an error.
+- `@@ symbol` takes `Reader::open` and `Reader.open`. Give the code without the type around
+  it. Comments, attributes and decorators above it stay, unless the new code has its own
+  comments or its own attributes. It is moved to the indentation of the old one. If several
+  have the name, give a line of it: `@@ symbol open@120`.
 - Nothing after `@@ with` deletes the old text, and one empty line leaves an empty line.
 - If a line of the text starts with `@@ ` itself, as in a diff, choose another mark:
   `aed apply notes.md --mark '%%'`, then `%% replace`, `%% with` and so on.
@@ -176,7 +189,7 @@ one are its text.
   Without the first `/`, it can start anywhere.
 
 `aed replace 'old' 'new' FILE...` is short for one replacement, with `--count N`, `--all`
-or `-E` for a regular expression. `aed diff` takes the input of `aed apply` and shows the
+or `-E` for a regular expression. The texts can start with a dash. `aed diff` takes the input of `aed apply` and shows the
 result without writing it.
 
 | Option | Meaning |
@@ -186,6 +199,52 @@ result without writing it.
 | `--allow-generated` | Edit lock files and generated files |
 | `--encoding NAME` | Encoding of files that are not UTF-8 or UTF-16, such as `gbk` |
 | `--max-chars N` | Characters of changed lines to print, 2000 by default. Also `AED_MAX_CHARS` |
+
+### Indentation
+
+Everything has to match exactly, with one exception. If whole lines are nowhere in the file,
+but the same lines with another indentation are there once, that place is taken, and the new
+text gets the indentation of the file. The output says so:
+
+```console
+$ aed apply src/limits.rs <<'AED'
+@@ replace
+if lines == 0 {
+    return true;
+}
+@@ with
+if lines < 2 {
+    return true;
+}
+AED
+applied 1 edit in 1 file, +1 -1 (undo: x7c2d)
+src/limits.rs | +1 -1
+@@ method Limits::admits
+  13 -         if lines == 0 {
+  13 +         if lines < 2 {
+edit 1: only the indentation of the old text was different; the new text got that of the file
+```
+
+This does not happen if the lines are not nested in the same way, if the edit is about
+nothing but the indentation, or if it is not clear where new lines would belong, as with a
+mixture of tabs and spaces, other steps than in the file, or strings of several lines. It does not happen for `regex`, nor with a number or `all`.
+
+A single line without its indentation is found as a part of that line, so nothing is moved. If
+new lines then end up further left than it, there is a warning.
+
+### Other formats
+
+Agents know two other formats well, and `aed apply` reads both. Files still have to be named
+on the command line, and the text has to be there exactly once, in whole lines.
+
+- **SEARCH/REPLACE:** blocks of `<<<<<<< SEARCH`, `=======` and `>>>>>>> REPLACE`, with the path
+  on a line above them or in `@@ file`. A block without old text makes a new file.
+- **`apply_patch`:** input that starts with `*** Begin Patch`. A line after `@@` says where to
+  look: in the function or type that starts there, or else below that line. Line numbers after
+  `@@` are not used. `*** Delete File` and `*** Move to` are refused with the command to run
+  instead, since whoever approves an edit does not expect a file to be gone.
+
+In both, all edits are matched against the file as it was, too.
 
 ## When an edit does not fit
 
@@ -203,10 +262,52 @@ rows
 AED
 nothing written, exit 3
 edit 1 (input line 1) replace: src/limits.rs: not found; closest: lines 12-13; first difference at line 13 col 16: the file has '=', the input has a space (text)
+  12 |     pub fn admits(&self, lines: usize) -> bool {
+  13 |         lines <= self.lines
 edit 2 (input line 6) replace: src/limits.rs: expected 1 match, found 5: lines 4 (Limits), 9 (Limits::new), 12 (Limits::admits), 13 (Limits::admits); add lines around it, look only in a part with 'in NAME' or 'in 40-80', or change all with 'all'
+both edits are kept; correct only edits 1 and 2, and leave out what is right already, such as '@@ with' and its text:
+aed retry k3f9m src/limits.rs <<'AED'
+@@ edit 1
+@@ replace
+...
+@@ edit 2
+@@ replace
+...
+AED
 ```
 
 The nearest place is only a hint. `aed` never changes text that is merely similar.
+
+### Corrections
+
+`aed retry` makes all edits of the failed command, with the corrections that you give:
+
+```sh
+aed retry k3f9m src/limits.rs <<'AED'
+@@ edit 1
+@@ replace
+    pub fn admits(&self, lines: usize) -> bool {
+        lines <= self.lines
+@@ edit 2
+@@ replace all
+AED
+```
+
+- An edit after `@@ edit 1` takes the place of edit 1. What it leaves out stays as it was:
+  here the new text of both, and the old text of the second one. That holds for the place as
+  well, such as `in Reader::open`; `in *` takes it away. `@@ with` alone gives another new text.
+- Lines that you add around the old text, to make it the only one of its kind, stay in the file:
+  they go around the new text as well. If a line could be lost for another reason, the new text
+  has to be given again, and the message says so.
+- If only one edit did not fit, `@@ edit` can be left out.
+- `@@ drop 2` leaves out edit 2. `@@ edit 3` adds one if there was no edit 3.
+- Without any input, as with `</dev/null`, all edits are tried again as they are, such as with
+  one more file on the command line.
+- **It is still all or nothing,** and everything is matched against the files as they are now.
+  If it fails again, the id stays, and what you have corrected is kept.
+- The id belongs to one command, so several agents in one directory do not get in each
+  other's way.
+- `aed diff` and `aed replace` keep nothing.
 
 | Code | Meaning |
 | :-- | :-- |
@@ -221,7 +322,31 @@ The nearest place is only a hint. `aed` never changes text that is merely simila
 If there are several problems, the code is that of the most serious one. Nothing was
 written unless the code is 0 or 6.
 
+## Taking a change back
+
+Every change prints an id. `aed undo k3f9m src/limits.rs src/main.rs` puts the files back as
+they were before it, byte by byte, and removes files that it made.
+
+- All files of the change have to be named. If you leave some out, or do not know the id any
+  more, the message has the whole command: try `aed undo src/main.rs`.
+- **If a file was changed since, nothing is undone,** by whomever it was. If that was `aed`, the
+  message has the command to take the later change back first.
+- An undo has an id as well, so it can be taken back itself.
+- Changes are kept for 7 days.
+
 ## Output
+
+After a change, the file is checked for syntax errors, if it is in one of the languages of ard,
+JSON or XML, and not over 1 MB. Those that were not there before get a warning:
+
+```text
+warning: src/limits.rs has a new syntax error, noticed at line 29; the change leaves 1 '}' too few
+```
+
+It is only a notice, and the exit code stays 0. The parser can notice an error far below its
+cause, and may not know the newest syntax of a language. It is no compiler: wrong indentation
+in Python, for example, is not noticed, and other kinds of files are not checked.
+
 
 Of more than 8 changed lines in one place, the first 4 and the last 2 are printed. The
 whole change is then in a file that the last line names. It is a patch that
@@ -231,7 +356,9 @@ With `--json`, success and failure both print one object on standard output. Its
 the number `schema`; within one number, fields are only added. The most useful ones are
 `ok`, `data.files` with `path`, `status`, `outcome`, `added`, `removed` and `diff`,
 `data.edits` with the lines of each match before and after, and `data.problems` with
-`edit`, `input_line`, `path`, `code`, `message` and the nearest place.
+`edit`, `input_line`, `path`, `code`, `message`, the nearest place, and as `excerpt` what the
+file has there. `data.undo` and `data.retry` are commands as lists of arguments, and
+`data.syntax_errors` holds what a change has broken.
 
 ## Protected files
 
@@ -247,9 +374,16 @@ the number `schema`; within one number, fields are only added. The most useful o
   its first five lines says so in the usual way, or if git ignores it and it is in a
   directory such as `build`, `dist`, `node_modules` or `target`.
 - The paths are checked before the input and any file are read. Files with secrets are
-  never opened, so nothing of them can get into a message or a patch.
+  never opened, so nothing of them can get into a message or a patch. If one is involved, also
+  if only an edit names it, the edits are not kept for `aed retry`.
 - This keeps an agent from mistakes. It is no wall: an agent that can run `aed` can usually
   run other programs, too.
+
+### What is kept
+
+Three things are kept for 7 days in the directory for temporary files, where only you can read
+them: edits that did not fit, the replaced parts of files for `aed undo`, and long diffs. If the
+directory cannot be used, `aed` works all the same, with a warning.
 
 ## How files are written
 
@@ -278,7 +412,8 @@ the number `schema`; within one number, fields are only added. The most useful o
 - UTF-8, and UTF-16 with a byte order mark, are recognized. Other encodings are guessed,
   which is enough for new text in ASCII. Any other new text needs `--encoding`, since a
   wrong guess would write garbage. Bytes that are not valid stay as they are.
-- Binary files and files over 100 MB are refused, and `in NAME` works up to 10 MB.
+- Binary files and files over 100 MB are refused, and `in NAME` and `@@ symbol` work up to
+  10 MB.
 - On Windows, Git Bash reads `\\` as `\` in a command that another program passes to it as
   an argument, before `aed` is started. If old text is not found for that reason, put the
   command in a file and run that.

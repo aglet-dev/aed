@@ -44,10 +44,13 @@ fn check_envelope(json: &Value, is_ok: bool) {
         ("edits", Value::is_array),
         ("problems", Value::is_array),
         ("warnings", Value::is_array),
+        ("syntax_errors", Value::is_array),
     ] {
         assert!(passes(&data[key]), "{key}: {data}");
     }
-    assert!(data.as_object().unwrap().contains_key("diff_file"));
+    for key in ["diff_file", "undo", "retry"] {
+        assert!(data.as_object().unwrap().contains_key(key), "{key}");
+    }
     for file in data["files"].as_array().unwrap() {
         let keys: Vec<&str> = file
             .as_object()
@@ -84,6 +87,7 @@ fn check_envelope(json: &Value, is_ok: bool) {
             [
                 "expected",
                 "hits",
+                "indentation_adjusted",
                 "index",
                 "input_line",
                 "op",
@@ -117,18 +121,22 @@ const SOURCE: &str = "struct A;\n\nimpl A {\n    fn one(&self) {\n        first(
 #[test]
 fn text_is_a_summary_and_the_changed_lines() {
     let workspace = Workspace::with(&[("a.rs", SOURCE.as_bytes()), ("b.txt", b"x\n")]);
-    let input = "@@ file a.rs\n@@ replace\nfirst();\n@@ with\n1;\n2;\n@@ delete\n        second();\n@@ file b.txt\n@@ append\ny\n@@ file c.txt\n@@ create\nnew\n";
+    let input = "@@ file a.rs\n@@ replace\nfirst();\n@@ with\n1;\n        2;\n@@ delete\n        second();\n@@ file b.txt\n@@ append\ny\n@@ file c.txt\n@@ create\nnew\n";
     for (command, verb) in [("diff", "would apply"), ("apply", "applied")] {
         let output = workspace.run(&[command, "a.rs", "b.txt", "c.txt"], input);
         assert_eq!(output.exit, 0, "{}", output.text());
         assert_eq!(output.error, "");
+        let undo = match command {
+            "apply" => format!(" (undo: {})", workspace.undo_id(&output)),
+            _ => String::new(),
+        };
         let expected = format!(
-            "{verb} 4 edits in 3 files, +4 -2\n\
+            "{verb} 4 edits in 3 files, +4 -2{undo}\n\
              a.rs | +2 -2\n\
              @@ method A::one\n\
              \x20  5 -         first();\n\
              \x20  5 +         1;\n\
-             \x20  6 + 2;\n\
+             \x20  6 +         2;\n\
              @@ method A::two\n\
              \x20  9 -         second();\n\
              b.txt | +1 -0\n\
@@ -143,8 +151,7 @@ fn text_is_a_summary_and_the_changed_lines() {
 #[test]
 fn json_of_a_success() {
     let workspace = Workspace::with(&[("a.rs", SOURCE.as_bytes()), ("b.txt", b"x\r\n")]);
-    let input =
-        "@@ file a.rs\n@@ replace\nfirst();\n@@ with\n1;\n2;\n@@ file c.txt\n@@ create\nnew\n";
+    let input = "@@ file a.rs\n@@ replace\nfirst();\n@@ with\n1;\n        2;\n@@ file c.txt\n@@ create\nnew\n";
     let args = ["apply", "a.rs", "b.txt", "c.txt", "--json"];
     let planned = workspace
         .run(&[&["diff"], &args[1..]].concat(), input)

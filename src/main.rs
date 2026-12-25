@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -5,7 +6,7 @@ use std::process::ExitCode;
 use aed::problem::Problem;
 use aed::report;
 use aed::run::{self, Command, Request, Response};
-use aed::script::{Count, DEFAULT_MARK, Edit, Op, Search, Target};
+use aed::script::{Count, DEFAULT_MARK, Edit, Op, Search, Target, Written};
 use clap::Parser;
 use clap::error::ErrorKind;
 
@@ -15,7 +16,7 @@ use clap::error::ErrorKind;
     version,
     arg_required_else_help = true,
     disable_help_subcommand = true,
-    override_usage = "aed apply FILE... <<'AED'\n       aed diff FILE... <<'AED'\n       aed replace OLD NEW FILE...",
+    override_usage = "aed apply FILE... <<'AED'\n       aed diff FILE... <<'AED'\n       aed replace OLD NEW FILE...\n       aed retry ID FILE... <<'AED'\n       aed undo ID FILE...",
     after_help = include_str!("help.txt")
 )]
 struct Cli {
@@ -68,10 +69,28 @@ enum Subcommand {
     /// Show what 'apply' would do, without writing
     #[command(after_help = SEE_HELP)]
     Diff(Input),
+    /// Correct the edits of a command that failed, and make all of them
+    #[command(after_help = SEE_HELP)]
+    Retry {
+        /// What the failed command has printed
+        id: String,
+        #[command(flatten)]
+        input: Input,
+    },
+    /// Take back a change
+    #[command(after_help = "\
+        Without an ID that is known, the last changes of the files are listed.")]
+    Undo {
+        /// What the change has printed
+        id: String,
+        /// The files that it has changed
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
     /// Replace one short text
     #[command(after_help = "\
-        OLD has to be there exactly once, in all files together. If OLD or NEW starts with\n\
-        '-', put '--' before it. For text with single quotes, use 'aed apply'.")]
+        OLD has to be there exactly once, in all files together. If OLD or NEW is the name of\n\
+        an option, put '--' before it. For text with single quotes, use 'aed apply'.")]
     Replace {
         /// Text to replace
         old: String,
@@ -96,7 +115,15 @@ enum Subcommand {
 }
 
 fn main() -> ExitCode {
-    let response = match Cli::try_parse() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let parsed = Cli::try_parse_from(&args).or_else(|error| match marked_texts(&args) {
+        // Such as `aed replace '- a' '- b' FILE`.
+        Some(args) if error.kind() == ErrorKind::UnknownArgument => {
+            Cli::try_parse_from(args).map_err(|_| error)
+        }
+        _ => Err(error),
+    });
+    let response = match parsed {
         Ok(cli) => match request(cli) {
             Ok(request) => run::run(&request),
             Err((problem, is_json)) => refused(&problem, is_json),
@@ -126,6 +153,41 @@ fn main() -> ExitCode {
     let _ = io::stdout().write_all(response.out.as_bytes());
     let _ = io::stderr().write_all(response.error.as_bytes());
     ExitCode::from(response.exit)
+}
+
+/// Puts `--` before the texts of `aed replace`, if one of them starts with a
+/// dash. `None` if that is not clear.
+fn marked_texts(args: &[OsString]) -> Option<Vec<OsString>> {
+    const WITH_VALUE: [&str; 5] = ["--count", "--file", "--root", "--encoding", "--max-chars"];
+    const WITHOUT: [&str; 5] = ["--all", "--regex", "-E", "--json", "--allow-generated"];
+    let start = args.iter().position(|arg| arg == "replace")? + 1;
+    let (mut before, mut texts) = (args[..start].to_vec(), Vec::new());
+    let mut has_file = false;
+    let mut rest = args[start..].iter();
+    while let Some(arg) = rest.next() {
+        let text = arg.to_string_lossy();
+        let name = text.split_once('=').map(|(name, _)| name);
+        if text == "--" {
+            return None;
+        } else if WITH_VALUE.contains(&&*text) {
+            has_file |= text == "--file";
+            before.extend([arg.clone(), rest.next()?.clone()]);
+        } else if WITHOUT.contains(&&*text) || name.is_some_and(|name| WITH_VALUE.contains(&name)) {
+            has_file |= name == Some("--file");
+            before.push(arg.clone());
+        } else {
+            texts.push(arg.clone());
+        }
+    }
+    // A mistyped option would move all others by one, and then the new text
+    // counts as a file.
+    let files = texts.get(2..)?;
+    if (files.is_empty() && !has_file) || !files.iter().all(|file| Path::new(file).exists()) {
+        return None;
+    }
+    before.push("--".into());
+    before.extend(texts);
+    Some(before)
 }
 
 /// A mistake in the arguments.
@@ -158,6 +220,7 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
     };
     let mut mark = DEFAULT_MARK.to_owned();
     let mut edits = None;
+    let mut given_id = None;
     let (command, files, more_files) = match cli.command {
         Subcommand::Apply(input) => {
             mark = input.mark;
@@ -166,6 +229,15 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
         Subcommand::Diff(input) => {
             mark = input.mark;
             (Command::Diff, input.files, input.more_files)
+        }
+        Subcommand::Retry { id, input } => {
+            mark = input.mark;
+            given_id = Some(id);
+            (Command::Retry, input.files, input.more_files)
+        }
+        Subcommand::Undo { id, files } => {
+            given_id = Some(id);
+            (Command::Undo, files, Vec::new())
         }
         Subcommand::Replace {
             old,
@@ -205,6 +277,8 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
                 count,
                 scope: None,
                 text: lines(&old),
+                is_whole: false,
+                is_last: false,
             };
             let new = lines(&new);
             edits = Some(vec![Edit {
@@ -216,12 +290,14 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
                 } else {
                     Op::Replace(search, new)
                 },
+                written: Written::default(),
             }]);
             (Command::Replace, files, more_files)
         }
     };
     Ok(Request {
         command,
+        id: given_id,
         files: files.into_iter().chain(more_files).collect(),
         edits,
         mark,

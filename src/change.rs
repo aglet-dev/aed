@@ -1,7 +1,10 @@
 //! What has changed in a file, line by line, and the patch that says so.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::path::{Component, Path};
+
+use ard::syntax::{self, Parsed};
 
 use crate::document::{Charset, Document, Patch, spliced};
 use crate::lines;
@@ -21,6 +24,7 @@ pub struct Run {
 pub struct Change {
     pub shown: String,
     pub is_new: bool,
+    pub is_deleted: bool,
     /// As text, both with a line break at the end, also if the file has none.
     pub old_text: String,
     pub new_text: String,
@@ -29,6 +33,7 @@ pub struct Change {
     /// The last line has no line break, before and after.
     is_open_ended: [bool; 2],
     is_utf8: bool,
+    new_parsed: OnceCell<Option<Parsed>>,
 }
 
 impl Change {
@@ -61,6 +66,8 @@ impl Change {
         Self {
             shown: shown.to_owned(),
             is_new: document.is_none(),
+            is_deleted: false,
+            new_parsed: OnceCell::new(),
             runs,
             old_text: old_text.to_owned(),
             new_bytes: bytes,
@@ -73,6 +80,53 @@ impl Change {
         }
     }
 
+    /// From one version of a file to another. `None` is no file.
+    pub fn between(shown: &str, old: Option<&Document>, new: Option<&Document>) -> Self {
+        let text = |document: Option<&Document>| document.map_or("", Document::text).to_owned();
+        let (old_text, new_text) = (text(old), text(new));
+        let patches: Vec<Patch> = lines::changes(&old_text, &new_text)
+            .into_iter()
+            .map(|change| Patch {
+                start: change.old.start,
+                end: change.old.end,
+                new: new_text[change.new].to_owned(),
+                edit: 0,
+            })
+            .collect();
+        let mut runs = runs(&old_text, &new_text, &patches);
+        let is_open_ended = [old, new].map(|one| one.is_some_and(Document::is_open_ended));
+        let is_utf8 = |document: Option<&Document>| {
+            document.is_none_or(|document| document.charset == Charset::Utf8)
+        };
+        // Only the last line break is another one.
+        let count = line_count(&old_text);
+        if runs.is_empty() && is_open_ended[0] != is_open_ended[1] && count > 0 {
+            let last = count - 1..count;
+            runs.push(Run {
+                old: last.clone(),
+                new: last,
+            });
+        }
+        Self {
+            shown: shown.to_owned(),
+            is_new: old.is_none() && new.is_some(),
+            is_deleted: new.is_none() && old.is_some(),
+            runs,
+            old_text,
+            new_text,
+            new_bytes: new.map_or(Vec::new(), |new| new.bytes().to_vec()),
+            is_open_ended,
+            is_utf8: is_utf8(old) && is_utf8(new),
+            new_parsed: OnceCell::new(),
+        }
+    }
+
+    /// The functions and types of the new text, if the language is known.
+    pub fn new_parsed(&self) -> Option<&Parsed> {
+        let parse = || syntax::parse_text(Path::new(&self.shown), &self.new_text).ok();
+        self.new_parsed.get_or_init(parse).as_ref()
+    }
+
     pub fn added(&self) -> usize {
         self.runs.iter().map(|run| run.new.len()).sum()
     }
@@ -82,7 +136,7 @@ impl Change {
     }
 
     pub fn is_changed(&self) -> bool {
-        self.is_new || !self.runs.is_empty()
+        self.is_new || self.is_deleted || !self.runs.is_empty()
     }
 
     /// The change in the format of git. With `old_bytes`, lines are given as
@@ -97,11 +151,15 @@ impl Change {
         if self.is_new {
             out.extend(b"new file mode 100644\n");
         }
+        if self.is_deleted {
+            out.extend(b"deleted file mode 100644\n");
+        }
         if self.runs.is_empty() {
             return out;
         }
         let from = if self.is_new { "/dev/null" } else { &a };
-        out.extend(format!("--- {from}\n+++ {b}\n").bytes());
+        let to = if self.is_deleted { "/dev/null" } else { &b };
+        out.extend(format!("--- {from}\n+++ {to}\n").bytes());
         let split =
             |bytes| -> Vec<&[u8]> { <[u8]>::split_inclusive(bytes, |b| *b == b'\n').collect() };
         // UTF-16 has no lines that a program for patches could read.

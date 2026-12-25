@@ -39,7 +39,7 @@ fn write(paths: &[PathBuf], hook: store::Hook) -> Result<(), Failure> {
         .map(|index| Change {
             path: &paths[index],
             before: before[index].as_deref(),
-            after: &after[index],
+            after: Some(&after[index]),
         })
         .collect();
     store::write(&changes, &[], hook)
