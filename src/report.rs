@@ -1,6 +1,7 @@
 //! Prints what was done, short enough for an agent.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::Path;
 
 use ard::budget::clip_line;
@@ -8,6 +9,7 @@ use ard::syntax::{self as code, Symbol};
 use serde::Serialize;
 
 use crate::change::{Change, Run};
+use crate::checks::MoveData;
 use crate::plan::{innermost, plural};
 use crate::problem::{Code, Excerpt, Problem};
 use crate::syntax::SyntaxError;
@@ -75,6 +77,9 @@ pub struct HitData {
     /// Lines in the new file. `None` if nothing is left there.
     pub new_start: Option<usize>,
     pub new_end: Option<usize>,
+    /// The file that has these new lines, if a move took them to another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
     pub symbol: Option<String>,
 }
 
@@ -90,6 +95,9 @@ pub struct EditData {
     /// Only the indentation of the old text was different, and the new text got
     /// that of the file.
     pub indentation_adjusted: bool,
+    /// For `move`: what it did, and what it may leave to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved: Option<MoveData>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -192,13 +200,50 @@ pub struct Body {
     pub is_cut: bool,
 }
 
+/// Lines of a file that a move took away or put there, counted from 0.
+#[derive(Debug, Default)]
+pub struct Moves {
+    /// Old lines, and where they are now.
+    pub gone: Vec<(Range<usize>, String)>,
+    /// New lines that are the same as the old ones, apart from the indentation.
+    pub same: Vec<Range<usize>>,
+}
+
+impl Moves {
+    /// Where all of these old lines are now.
+    fn goal(&self, old: &Range<usize>) -> Option<&str> {
+        // The empty line that is gone can be that on the other side.
+        let is_part = |line: usize| {
+            let mut gone = self.gone.iter();
+            gone.any(|(gone, _)| gone.start <= line + 1 && line <= gone.end)
+        };
+        let mut parts = self.gone.iter();
+        let mut goals = parts
+            .by_ref()
+            .filter(|(gone, _)| gone.start < old.end && old.start < gone.end)
+            .map(|(_, goal)| goal.as_str());
+        let first = goals.next()?;
+        let is_one = goals.all(|goal| goal == first);
+        old.clone()
+            .all(is_part)
+            .then_some(if is_one { first } else { "" })
+    }
+
+    fn has_same(&self, new: &Range<usize>) -> bool {
+        let mut same = self.same.iter();
+        same.any(|same| same.start <= new.start + 1 && new.end <= same.end + 2)
+    }
+}
+
 /// `notes` holds what is to be said of each file after its counts.
-pub fn body(changes: &[Change], notes: &[String], max_chars: usize) -> Body {
+pub fn body(changes: &[Change], notes: &[String], moves: &[Moves], max_chars: usize) -> Body {
     let mut out = String::new();
     let mut left = max_chars;
     let mut is_cut = false;
     let mut is_full = false;
+    let none = Moves::default();
     for (index, (change, note)) in changes.iter().zip(notes).enumerate() {
+        let moves = moves.get(index).unwrap_or(&none);
         if index == MAX_FILES {
             let _ = writeln!(out, "... {}", plural(changes.len() - index, "more file"));
             is_cut = true;
@@ -227,8 +272,15 @@ pub fn body(changes: &[Change], notes: &[String], max_chars: usize) -> Body {
                 label = new_label;
                 let _ = writeln!(hunk, "{}", format!("@@ {label}").trim_end());
             }
-            let is_short = push_run(&mut hunk, change, run);
-            is_cut |= is_short;
+            let goal = moves.goal(&run.old).filter(|_| run.new.is_empty());
+            if let Some(goal) = goal {
+                let count = plural(run.old.len(), "line");
+                let line = run.old.start + 1;
+                let _ = writeln!(hunk, "{line:>4} - ({count} moved{goal})");
+            } else {
+                let is_short = push_run(&mut hunk, change, run);
+                is_cut |= is_short && !(run.old.is_empty() && moves.has_same(&run.new));
+            }
             let length = hunk.chars().count();
             if length > left {
                 let more = change.runs.len() - index;

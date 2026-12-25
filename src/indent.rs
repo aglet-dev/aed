@@ -269,6 +269,56 @@ impl Fit {
     }
 }
 
+/// How far one step goes, and in what: as in `(' ', 4)`.
+fn steps_of(text: &str) -> Option<(char, usize)> {
+    match sign_of(text)? {
+        ' ' => Some((' ', step_of(text)?)),
+        sign => Some((sign, 1)),
+    }
+}
+
+/// One step of indentation. Four spaces if the text does not show any.
+pub fn unit_of(text: &str) -> String {
+    let (sign, count) = steps_of(text).unwrap_or((' ', 4));
+    String::from(sign).repeat(count)
+}
+
+/// What a step of one file and of another is made of, if one goes by tabs and
+/// the other by spaces.
+pub type Units = Option<((char, usize), (char, usize))>;
+
+pub fn units(from: &str, to: &str) -> Units {
+    let (from, to) = (steps_of(from)?, steps_of(to)?);
+    (from.0 != to.0).then_some((from, to))
+}
+
+/// Code that goes from one place to another, with the indentation of the new
+/// one. `can_move` says for each line, from 0, whether its indentation means
+/// nothing. A line that stands further left than the code stays there.
+pub fn moved(
+    lines: &[String],
+    can_move: impl Fn(usize) -> bool,
+    (from, to): (&str, &str),
+    units: Units,
+) -> Body {
+    let one = |(index, line): (usize, &String)| {
+        let (indent, rest) = split(line);
+        let deeper = indent.strip_prefix(from);
+        let Some(deeper) = deeper.filter(|_| can_move(index) && !rest.is_empty()) else {
+            return line.clone();
+        };
+        let deeper = match units {
+            Some(((sign, count), (new, new_count))) if only(deeper, sign) => {
+                let steps = String::from(new).repeat(deeper.len() / count * new_count);
+                steps + &" ".repeat(deeper.len() % count)
+            }
+            _ => deeper.to_owned(),
+        };
+        format!("{to}{deeper}{rest}")
+    };
+    lines.iter().enumerate().map(one).collect()
+}
+
 /// Whether a string goes over several lines that stand no deeper than the first
 /// line of all. Code is deeper there, so these lines are as they have to be.
 fn has_fixed_lines(lines: &[String]) -> bool {
@@ -448,6 +498,22 @@ mod tests {
             ),
         ] {
             assert_eq!(fitted(file, old, new).as_deref(), Some(expected), "{old:?}");
+        }
+    }
+
+    #[test]
+    fn moved_code_gets_the_indentation_of_its_new_place() {
+        let (four, two, tabs) = ("a\n    b", "a\n  b", "a\n\tb");
+        for (text, places, files, expected) in [
+            ("    a\n        b\n#c\n", ("    ", ""), (four, four), "a\n    b\n#c\n"),
+            ("a\n    b", ("", "  "), (four, two), "  a\n      b"),
+            ("    a\n         b", ("    ", ""), (four, tabs), "a\n\t b"),
+            ("\ta\n\t\tb", ("\t", "  "), (tabs, two), "  a\n    b"),
+            ("\ta\n\t\tb", ("\t", ""), (tabs, "a"), "a\n\tb"),
+        ] {
+            let units = units(files.0, files.1);
+            let found = moved(&body(text), |_| true, places, units);
+            assert_eq!(found.join("\n"), expected, "{text:?}");
         }
     }
 
