@@ -611,3 +611,52 @@ fn protected_files_are_no_goal() {
     assert_eq!(output.exit, 2);
     assert_eq!(workspace.files(), before);
 }
+
+/// Moves functions of this program to random places. No line may be lost or
+/// changed, and the code has to stay valid.
+#[test]
+fn real_code_keeps_all_of_its_lines() {
+    use aed::document::{Document, spliced};
+    use aed::plan::{Source, plan};
+    use ard::syntax::{Kind, Symbol, parse_text};
+
+    let lines = |text: &str| -> Vec<String> {
+        let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let mut lines: Vec<String> = lines.map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    let mut state = 7_u64;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % below as u64).unwrap()
+    };
+    let mut count = 0;
+    for name in ["src/change.rs", "src/head.rs", "src/problem.rs", "src/undo.rs"] {
+        let text = std::fs::read_to_string(name).unwrap().replace("\r\n", "\n");
+        let parsed = parse_text(name.as_ref(), &text).unwrap();
+        let symbols = parsed.symbols.iter();
+        let symbols: Vec<&Symbol> = symbols.filter(|one| one.kind != Kind::Block).collect();
+        for _ in 0..20 {
+            let (a, b) = (random(symbols.len()), random(symbols.len()));
+            let place = ["after", "before"][random(2)];
+            let (a, b) = (symbols[a], symbols[b]);
+            let input = format!("@@ move {}@{} {place} {}@{}", a.name, a.end, b.name, b.end);
+            let edits = aed::script::parse(&input, "@@").edits;
+            let document = Document::new(text.clone().into_bytes(), None).unwrap();
+            let source = Source::new(name.to_owned(), Some(document));
+            // Such as a type into one of its own functions.
+            let Ok(plan) = plan(&[source], &edits) else {
+                continue;
+            };
+            let new = spliced(&text, &plan.patches[0]);
+            assert_eq!(lines(&new), lines(&text), "{name}: {input}");
+            let parsed = parse_text(name.as_ref(), &new).unwrap();
+            assert!(!parsed.has_errors(), "{name}: {input}");
+            count += 1;
+        }
+    }
+    assert!(count > 50, "{count}");
+}
