@@ -1,3 +1,5 @@
+mod skills;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -16,8 +18,7 @@ use clap::error::ErrorKind;
     version,
     arg_required_else_help = true,
     disable_help_subcommand = true,
-    override_usage = "aed apply FILE... <<'AED'\n       aed diff FILE... <<'AED'\n       aed replace OLD NEW FILE...\n       aed retry ID FILE... <<'AED'\n       aed undo ID FILE...",
-    after_help = include_str!("help.txt")
+    override_usage = "aed COMMAND [OPTIONS] FILE..."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -59,18 +60,16 @@ struct Input {
     mark: String,
 }
 
-const SEE_HELP: &str = "'aed --help' explains the edits.";
-
 #[derive(clap::Subcommand)]
 enum Subcommand {
     /// Make the edits given on standard input
-    #[command(after_help = SEE_HELP)]
+    #[command(override_usage = "aed apply [OPTIONS] FILE... <<'AED'")]
     Apply(Input),
     /// Show what 'apply' would do, without writing
-    #[command(after_help = SEE_HELP)]
+    #[command(override_usage = "aed diff [OPTIONS] FILE... <<'AED'")]
     Diff(Input),
     /// Correct the edits of a command that failed, and make all of them
-    #[command(after_help = SEE_HELP)]
+    #[command(override_usage = "aed retry [OPTIONS] ID FILE... <<'AED'")]
     Retry {
         /// What the failed command has printed
         id: String,
@@ -78,8 +77,7 @@ enum Subcommand {
         input: Input,
     },
     /// Take back a change
-    #[command(after_help = "\
-        Without an ID that is known, the last changes of the files are listed.")]
+    #[command(override_usage = "aed undo [OPTIONS] ID FILE...")]
     Undo {
         /// What the change has printed
         id: String,
@@ -88,9 +86,7 @@ enum Subcommand {
         files: Vec<PathBuf>,
     },
     /// Replace one short text
-    #[command(after_help = "\
-        OLD has to be there exactly once, in all files together. If OLD or NEW is the name of\n\
-        an option, put '--' before it. For text with single quotes, use 'aed apply'.")]
+    #[command(override_usage = "aed replace [OPTIONS] OLD NEW FILE...")]
     Replace {
         /// Text to replace
         old: String,
@@ -112,10 +108,70 @@ enum Subcommand {
         #[arg(short = 'E', long = "regex")]
         regex: bool,
     },
+    /// Print the skill of a command, or that of the whole program
+    #[command(alias = "help")]
+    Skills {
+        /// The command [default: the program as a whole]
+        command: Option<String>,
+    },
+}
+
+/// The command that the arguments name, and those that follow it.
+fn command_of(args: &[OsString]) -> Option<(&str, &[OsString])> {
+    const WITH_VALUE: [&str; 3] = ["--root", "--encoding", "--max-chars"];
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        let arg = arg.to_str()?;
+        if !arg.starts_with('-') {
+            return Some((arg, &args[index + 1..]));
+        }
+        index += 1 + usize::from(WITH_VALUE.contains(&arg));
+    }
+    None
+}
+
+/// `aed create FILE`, which seems natural but is an edit of `aed apply`.
+fn how_to_create(rest: &[OsString]) -> Problem {
+    let is_file = |arg: &&OsString| !arg.to_string_lossy().starts_with('-');
+    let files: Vec<OsString> = rest.iter().filter(is_file).cloned().collect();
+    let shown = |file: &OsString| file.to_string_lossy().into_owned();
+    let mut command: Vec<OsString> = vec!["aed".into(), "apply".into()];
+    command.extend(files.iter().cloned());
+    if files.is_empty() {
+        command.push("FILE".into());
+    }
+    let command = ard::resume::command_line(&command);
+    let command = command.unwrap_or_else(|| "aed apply FILE".to_owned());
+    let edits = match files.as_slice() {
+        [] | [_] => "@@ create\ncontent of the new file\n".to_owned(),
+        files => {
+            let files = files.iter().map(shown);
+            let edits = files.map(|file| format!("@@ file {file}\n@@ create\ncontent of {file}\n"));
+            edits.collect()
+        }
+    };
+    let there = files.iter().find(|file| Path::new(file).exists());
+    let there = there.map_or(String::new(), |file| {
+        format!(
+            "; {} is there already, so change it with other edits",
+            shown(file)
+        )
+    });
+    Problem::usage(format!(
+        "there is no 'aed create': 'aed apply' makes new files as well{there}\n{command} <<'AED'\n{edits}AED"
+    ))
 }
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
+    let command = command_of(&args);
+    let is_json = std::env::args_os()
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json");
+    if let Some(("create", rest)) = command {
+        return print(&refused(&how_to_create(rest), is_json));
+    }
+    let skill = || skills::of(command.map(|(command, _)| command)).text;
     let parsed = Cli::try_parse_from(&args).or_else(|error| match marked_texts(&args) {
         // Such as `aed replace '- a' '- b' FILE`.
         Some(args) if error.kind() == ErrorKind::UnknownArgument => {
@@ -124,31 +180,52 @@ fn main() -> ExitCode {
         _ => Err(error),
     });
     let response = match parsed {
+        Ok(Cli {
+            command: Subcommand::Skills { command },
+            ..
+        }) => match skills::find(command.as_deref()) {
+            Ok(skill) if is_json => said(report::other_json("skills", &skill) + "\n"),
+            Ok(skill) => said(skill.text),
+            Err(problem) => refused(&problem, is_json),
+        },
         Ok(cli) => match request(cli) {
             Ok(request) => run::run(&request),
             Err((problem, is_json)) => refused(&problem, is_json),
         },
         Err(error) => {
-            let is_help = matches!(
-                error.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            );
-            if is_help {
-                let _ = error.print();
-                return ExitCode::SUCCESS;
+            match error.kind() {
+                ErrorKind::DisplayHelp => return print(&said(skill())),
+                ErrorKind::DisplayVersion => {
+                    let _ = error.print();
+                    return ExitCode::SUCCESS;
+                }
+                ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                    return print(&Response {
+                        out: String::new(),
+                        error: skill(),
+                        exit: 2,
+                    });
+                }
+                _ => {}
             }
-            if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
-                let _ = error.print();
-                return ExitCode::from(2);
-            }
-            let is_json = std::env::args_os()
-                .take_while(|arg| arg != "--")
-                .any(|arg| arg == "--json");
             let message = error.to_string();
             let message = message.trim().strip_prefix("error: ").unwrap_or(&message);
             refused(&Problem::usage(message.trim()), is_json)
         }
     };
+    print(&response)
+}
+
+/// An answer that is no change of files.
+fn said(text: String) -> Response {
+    Response {
+        out: text,
+        error: String::new(),
+        exit: 0,
+    }
+}
+
+fn print(response: &Response) -> ExitCode {
     // The files are written. Whether anyone reads this changes nothing.
     let _ = io::stdout().write_all(response.out.as_bytes());
     let _ = io::stderr().write_all(response.error.as_bytes());
@@ -294,6 +371,7 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
             }]);
             (Command::Replace, files, more_files)
         }
+        Subcommand::Skills { .. } => unreachable!("it has no request"),
     };
     Ok(Request {
         command,

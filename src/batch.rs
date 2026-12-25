@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::kept::{self, Kind};
 use crate::problem::{Code, Problem};
-use crate::script::{self, Body, Corrections, Draft, Edit, Form, Target, Written};
+use crate::script::{self, Body, Corrections, Draft, Edit, Form, Op, Target, Written};
 
 /// Of the format that is kept.
 const VERSION: u32 = 1;
@@ -119,11 +119,18 @@ impl Batch {
     }
 
     /// The paths that the edits name.
-    pub fn targets(&self) -> impl Iterator<Item = &str> {
-        self.edits.iter().filter_map(|edit| match &edit.target {
-            Target::Path(path) => Some(path.as_str()),
-            _ => None,
-        })
+    pub fn targets(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        for edit in &self.edits {
+            if let Target::Path(path) = &edit.target {
+                paths.push(path.clone());
+            }
+            // The mark is only for messages.
+            if let Ok(Op::Move { to: Some(to), .. }) = script::finish(&edit.written, "@@") {
+                paths.push(to);
+            }
+        }
+        paths
     }
 
     /// The edits with the corrections in them.
@@ -507,7 +514,7 @@ fn is_moved(old: &[String], now: &[String], new: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::script::{Op, parse, parse_corrections};
+    use crate::script::{parse, parse_corrections};
 
     /// Three edits, of which the second did not fit.
     fn batch() -> Batch {

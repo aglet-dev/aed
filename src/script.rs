@@ -74,6 +74,24 @@ impl Action {
     }
 }
 
+/// A function or type, and a line in it if several have the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub name: String,
+    pub line: Option<usize>,
+}
+
+/// Where `move` puts something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// At the end of a file.
+    End,
+    Before(Named),
+    After(Named),
+    /// At the end of a type.
+    Into(Named),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Replace(Search, Body),
@@ -100,6 +118,13 @@ pub enum Op {
         name: String,
         line: Option<usize>,
         new: Body,
+    },
+    /// A function or type to another place.
+    Move {
+        what: Named,
+        /// `None` for the same file.
+        to: Option<String>,
+        place: Place,
     },
     Append(Body),
     Create(Body),
@@ -131,6 +156,7 @@ impl Op {
             Self::Block { .. } => "block",
             Self::Lines { .. } => "lines",
             Self::Symbol { .. } => "symbol",
+            Self::Move { .. } => "move",
             Self::Append(..) => "append",
             Self::Create(..) => "create",
             Self::Section { .. } => "section",
@@ -238,7 +264,8 @@ pub struct Input {
     pub broken: Option<Vec<usize>>,
 }
 
-const KEYWORDS: [&str; 14] = [
+/// What starts an edit.
+pub const KEYWORDS: [&str; 15] = [
     "replace",
     "regex",
     "delete",
@@ -247,6 +274,7 @@ const KEYWORDS: [&str; 14] = [
     "block",
     "lines",
     "symbol",
+    "move",
     "append",
     "create",
     "section",
@@ -254,7 +282,8 @@ const KEYWORDS: [&str; 14] = [
     "xcstrings",
     "xml",
 ];
-const PARTS: [&str; 3] = ["with", "insert", "to"];
+/// What divides the parts of an edit.
+pub const PARTS: [&str; 3] = ["with", "insert", "to"];
 /// Only for `aed retry`.
 const CORRECTIONS: [&str; 2] = ["edit", "drop"];
 
@@ -741,6 +770,12 @@ impl<'a> Parser<'a> {
         if CORRECTIONS.contains(&word) {
             return format!("'{mark} {word}' is for 'aed retry', which corrects earlier edits");
         }
+        let is_move = |open: &Open| open.written.keyword == "move";
+        if ["to", "into"].contains(&word) && self.open.as_ref().is_some_and(is_move) {
+            return format!(
+                "the place belongs in the line of '{mark} move', as in '{mark} move NAME to PATH after OTHER'"
+            );
+        }
         let known = KEYWORDS.into_iter().chain(PARTS).chain(["file"]);
         let similar = if PARTS.contains(&word) {
             format!("nothing can follow '{mark} {word}', but there is '{argument}'")
@@ -880,6 +915,14 @@ pub fn finish(written: &Written, mark: &str) -> Result<Op, String> {
                 line,
                 new: first,
             }
+        }
+        "move" => {
+            if first.iter().any(|line| !line.trim().is_empty()) {
+                return Err(format!(
+                    "'{mark} move' takes no text below it; to change the code as well, add an edit of its own, such as '{mark} replace in NAME'"
+                ));
+            }
+            read_move(std::mem::take(&mut arguments.rest), mark)?
         }
         "append" => Op::Append(first),
         "create" => Op::Create(first),
@@ -1099,6 +1142,71 @@ fn check_lines((start, end): (usize, usize), text: &str) -> Result<(usize, usize
     Ok((start, end))
 }
 
+/// `parse to src/b.rs after Reader::open` and the like.
+fn read_move(text: &str, mark: &str) -> Result<Op, String> {
+    let example = format!("as in '{mark} move NAME to PATH' or '{mark} move NAME after OTHER'");
+    // The words that divide the line, each only once: a path can hold them, too.
+    let mut parts: Vec<(&str, &str)> = Vec::new();
+    let (mut start, mut keyword, mut at) = (0, "", 0);
+    for word in text.split(' ') {
+        let is_place = |word: &str| matches!(word, "before" | "after" | "into");
+        let is_new = |known: &str| {
+            let is_used = parts.iter().any(|(other, _)| *other == known) || keyword == known;
+            !is_used
+        };
+        let has_place = is_place(keyword) || parts.iter().any(|(other, _)| is_place(other));
+        if (word == "to" && is_new("to")) || (is_place(word) && !has_place) {
+            parts.push((keyword, text[start..at].trim()));
+            keyword = word;
+            start = at + word.len();
+        }
+        at += word.len() + 1;
+    }
+    parts.push((keyword, text[start.min(text.len())..].trim()));
+    let part = |name: &str| {
+        let mut parts = parts.iter();
+        parts
+            .find(|(other, _)| *other == name)
+            .map(|(_, part)| *part)
+    };
+    let what = part("").unwrap_or_default();
+    if what.is_empty() {
+        return Err(format!(
+            "'{mark} move' needs the name of a function or type, {example}"
+        ));
+    }
+    if parts.len() == 1 {
+        return Err(format!("say where '{what}' goes, {example}"));
+    }
+    if let Some((keyword, _)) = parts.iter().find(|(_, part)| part.is_empty()) {
+        let what = if *keyword == "to" {
+            "the path of a file"
+        } else {
+            "a name"
+        };
+        return Err(format!("'{keyword}' needs {what} behind it, {example}"));
+    }
+    let named = |text: &str| match read_scope(text) {
+        Ok(Scope::Symbol(name, line)) => Ok(Named { name, line }),
+        _ => Err(format!(
+            "'{text}' is no name; '{mark} move' goes by the names of functions and types, {example}"
+        )),
+    };
+    let place = ["before", "after", "into"]
+        .into_iter()
+        .find_map(|name| Some((name, part(name)?)));
+    Ok(Op::Move {
+        what: named(what)?,
+        to: part("to").map(str::to_owned),
+        place: match place {
+            None => Place::End,
+            Some(("before", name)) => Place::Before(named(name)?),
+            Some(("after", name)) => Place::After(named(name)?),
+            Some((_, name)) => Place::Into(named(name)?),
+        },
+    })
+}
+
 fn read_scope(text: &str) -> Result<Scope, String> {
     if let Some(lines) = read_lines(text) {
         let (start, end) = check_lines(lines, text)?;
@@ -1162,6 +1270,57 @@ mod tests {
                 body(&["", "@@@ b"])
             )]
         );
+    }
+
+    #[test]
+    fn places_of_a_move() {
+        let named = |name: &str, line| Named {
+            name: name.to_owned(),
+            line,
+        };
+        for (line, what, to, place) in [
+            ("a to b.rs", named("a", None), Some("b.rs"), Place::End),
+            (
+                "A::b@12 to c d.rs after E::f",
+                named("A::b", Some(12)),
+                Some("c d.rs"),
+                Place::After(named("E::f", None)),
+            ),
+            (
+                "a before b@3",
+                named("a", None),
+                None,
+                Place::Before(named("b", Some(3))),
+            ),
+            (
+                "a  into B to c.rs",
+                named("a", None),
+                Some("c.rs"),
+                Place::Into(named("B", None)),
+            ),
+            (
+                "a to how to.py before b",
+                named("a", None),
+                Some("how to.py"),
+                Place::Before(named("b", None)),
+            ),
+        ] {
+            let to = to.map(str::to_owned);
+            let expected = Op::Move { what, to, place };
+            assert_eq!(ops(&format!("@@ move {line}\n\n")), [expected], "{line}");
+        }
+        for (input, part) in [
+            ("@@ move\n", "needs the name of a function or type"),
+            ("@@ move a\n", "say where 'a' goes"),
+            ("@@ move a to\n", "'to' needs the path of a file"),
+            ("@@ move a after\n", "'after' needs a name"),
+            ("@@ move to b.rs\n", "needs the name of a function or type"),
+            ("@@ move 4-9 to b.rs\n", "'4-9' is no name"),
+            ("@@ move a to b.rs\nx\n", "takes no text below it"),
+            ("@@ move a\n@@ to b.rs\n", "in the line of '@@ move'"),
+        ] {
+            assert!(message(input).contains(part), "{input}: {}", message(input));
+        }
     }
 
     #[test]

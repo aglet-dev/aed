@@ -30,6 +30,8 @@ src/main.rs | +1 -0
 - **It is checked before anything is written.** Each text has to be there exactly once, or
   as often as you say. If one edit does not fit, no file changes, and all problems are
   listed at once, each with what the file has there.
+- **Code moves by name.** `@@ move parse_header to src/http.rs` takes a function or type with
+  its comments to another place, without the code in the command.
 - **A mistake costs little.** `aed retry` takes only the edit that did not fit, and
   `aed undo` takes a change back. A change that breaks the syntax gets a warning.
 - **All files change, or none.** If writing fails, what was written is put back.
@@ -54,13 +56,13 @@ nothing else.
 | macOS, Intel | `x86_64-apple-darwin.tar.gz` |
 | Windows, x86_64 | `x86_64-pc-windows-msvc.zip` |
 
-There is also a `x86_64-unknown-linux-gnu` package. It needs glibc 2.39, as in Ubuntu
-24.04, and has no advantage otherwise.
+There is also a `x86_64-unknown-linux-gnu` package. It needs glibc 2.43, as in Ubuntu
+26.04, and has no advantage otherwise.
 
 On Linux and macOS:
 
 ```sh
-version=0.2.0
+version=0.3.0
 target=x86_64-unknown-linux-musl   # or the one for your Mac
 url=https://github.com/aglet-dev/aed/releases/download/v$version
 curl -fLO "$url/aed-$version-$target.tar.gz"
@@ -72,7 +74,7 @@ mkdir -p ~/.local/bin
 mv "aed-$version-$target/aed" ~/.local/bin/
 ```
 
-On Windows, compare the output of `Get-FileHash aed-0.2.0-x86_64-pc-windows-msvc.zip` with
+On Windows, compare the output of `Get-FileHash aed-0.3.0-x86_64-pc-windows-msvc.zip` with
 the line in `SHA256SUMS`, unpack the file and move `aed.exe` to a directory on `PATH`.
 
 `~/.local/bin` has to be on `PATH`. If `aed --version` is not found, add
@@ -101,8 +103,14 @@ ard is a submodule in `vendor/ard`. If it is missing, run `git submodule update 
 
 ## Use by agents
 
-`aed --help` tells an agent all it needs. A few lines in its instructions, such as
-`CLAUDE.md` or `AGENTS.md`, make it use `aed` from the start:
+`aed --help` is written for agents, not for people. It prints an [Agent
+Skill](https://agentskills.io/specification), that is a whole `SKILL.md`: how an edit looks,
+which commands there are, and what the exit codes mean. `aed skills COMMAND` prints one for
+each command, with all of its options: `aed skills apply` has all kinds of edits.
+
+A few lines in the instructions of the agent, such as `CLAUDE.md` or `AGENTS.md`, make it use
+`aed` from the start. Keep the example: in a trial, agents that were only told that there is
+an `aed` mostly went on with Python and `sed`.
 
 ````text
 Edit files with `aed`, not python or `sed -i`. No need to read the file first.
@@ -113,8 +121,9 @@ Edit files with `aed`, not python or `sed -i`. No need to read the file first.
   exact old text
   @@ with
   new text
+  @@ move parse_header to b.rs after Reader::open
   @@ file b.rs
-  @@ symbol Reader::open
+  @@ symbol Reader::close
   all of the new code of this function
   AED
 
@@ -122,9 +131,27 @@ Each edit must match exactly once. `@@ replace in Reader::open` looks only there
 and `@@ replace all` changes every match.
 Nothing is written unless every edit matches. If it fails, do not send all of it
 again: run the `aed retry` command that it prints, with only the correction.
-One short change: `aed replace 'old' 'new' file`. Run `aed --help` once for the
-other edits and for `aed undo`.
+To move a function or type, use `@@ move` instead of typing it again.
+One short change: `aed replace 'old' 'new' file`. Run `aed skills apply` once for the
+other edits, such as new files, and `aed --help` for the other commands.
 ````
+
+Or save the skill where the agent looks for skills, so that it is only read when it is
+needed. For Claude Code, that is:
+
+```sh
+mkdir -p ~/.claude/skills/aed
+aed --help > ~/.claude/skills/aed/SKILL.md
+```
+
+This one leads to the others, so they do not have to be saved. Save it again after an update
+of `aed`.
+
+| Command | Prints |
+| :-- | :-- |
+| `aed --help`, `aed skills`, `aed help` | The skill of `aed` as a whole |
+| `aed skills apply`, `aed apply --help`, `aed help apply` | All about one command |
+| `aed skills apply --json` | The same, in the field `text` of `data` |
 
 The files that can change are all in the first line of the command, for `retry` and `undo`
 as well, so that whoever approves it sees them. In Claude Code, these rules also match commands with a heredoc of
@@ -149,6 +176,7 @@ one are its text.
 | `@@ delete` | Text to delete. Whole lines go without leaving an empty one |
 | `@@ before`, `@@ after` | Text to find, `@@ insert`, whole lines to put above or below it |
 | `@@ symbol Reader::open` | All of the new code of a function or type, in place of the old one |
+| `@@ move parse to src/b.rs after Url::open` | Nothing: the function or type goes to another place |
 | `@@ block` | First lines, `@@ to`, last lines, `@@ with`, new text |
 | `@@ regex` | [Pattern](https://docs.rs/regex/latest/regex/#syntax), `@@ with`, new text with `$1` or `${1}` for a group. `${name}` is plain text |
 | `@@ lines 42-97` | Old text of these lines, `@@ with`, new text. The first lines, `@@ to` and the last ones are enough |
@@ -199,6 +227,54 @@ result without writing it.
 | `--allow-generated` | Edit lock files and generated files |
 | `--encoding NAME` | Encoding of files that are not UTF-8 or UTF-16, such as `gbk` |
 | `--max-chars N` | Characters of changed lines to print, 2000 by default. Also `AED_MAX_CHARS` |
+
+### Moving code
+
+```console
+$ aed apply src/parser.rs src/url.rs <<'AED'
+@@ move decode_percent to src/url.rs after encode_percent
+AED
+applied 1 edit in 2 files, +34 -34 (undo: q9a7v)
+src/parser.rs | +0 -34
+@@ function decode_percent
+  37 - (34 lines moved to src/url.rs:21)
+src/url.rs | +34 -0
+@@ function decode_percent
+  21 + /// Replaces `%41` by `A`.
+...
+edit 1: moved decode_percent from src/parser.rs lines 37-69 to src/url.rs lines 21-53
+check: src/url.rs has no import for Cow; src/parser.rs has: use std::borrow::Cow;
+check: src/parser.rs uses decode_percent at line 42, without an import
+check: decode_percent is private in src/url.rs, and src/parser.rs uses it
+```
+
+`@@ move NAME`, and then one or both of these:
+
+| Place | Meaning |
+| :-- | :-- |
+| `to PATH` | Another file, or the end of the same one. It can be a new file |
+| `after OTHER`, `before OTHER` | Next to another function or type |
+| `into TYPE` | At the end of a type, an `impl` block or a module |
+
+- **The end of a file** is above what has to stay last: a module with tests, `if __name__ ==
+  "__main__"`, `module.exports`, and the `#endif` of a header. A method goes to the end of the
+  type of the same name there. If there is none, you have to say where it goes.
+- **What goes along:** comments right above the code, attributes, decorators, and the
+  signatures of an overloaded function in TypeScript. A type takes its `impl` blocks, its
+  extensions and, in Go, its methods with it, if they are in the same file. With a line, as in
+  `Reader@12`, it is only what holds that line.
+- Indentation and empty lines are set as the new place has them. Strings of several lines stay
+  as they are.
+- **Edits of the code that is moved** go with it. Give them for the old file, as if nothing was
+  moved: `@@ replace in decode_percent`, `fn decode`, `@@ with`, `pub fn decode`.
+- Several that go to the same place stand there in the order of the edits.
+- If the new place has something of that name already, nothing is moved, unless the same command
+  takes that away or it is another overload.
+- **Imports and calls are not changed.** What the two files may need is listed in lines that
+  start with `check:`. They go by names alone, so they can be wrong, and nothing is said of
+  other files. What the same command has put right is not listed.
+- With `aed retry`, such an edit is given again as a whole. `aed undo` puts both files back.
+- It works in the languages with functions by name. The code has to have its lines for itself.
 
 ### Indentation
 
@@ -355,7 +431,8 @@ whole change is then in a file that the last line names. It is a patch that
 With `--json`, success and failure both print one object on standard output. Its layout has
 the number `schema`; within one number, fields are only added. The most useful ones are
 `ok`, `data.files` with `path`, `status`, `outcome`, `added`, `removed` and `diff`,
-`data.edits` with the lines of each match before and after, and `data.problems` with
+`data.edits` with the lines of each match before and after, and for a move with `moved`, which
+has the new place and what it may leave to do, and `data.problems` with
 `edit`, `input_line`, `path`, `code`, `message`, the nearest place, and as `excerpt` what the
 file has there. `data.undo` and `data.retry` are commands as lists of arguments, and
 `data.syntax_errors` holds what a change has broken.
@@ -412,8 +489,8 @@ directory cannot be used, `aed` works all the same, with a warning.
 - UTF-8, and UTF-16 with a byte order mark, are recognized. Other encodings are guessed,
   which is enough for new text in ASCII. Any other new text needs `--encoding`, since a
   wrong guess would write garbage. Bytes that are not valid stay as they are.
-- Binary files and files over 100 MB are refused, and `in NAME` and `@@ symbol` work up to
-  10 MB.
+- Binary files and files over 100 MB are refused, and `in NAME`, `@@ symbol` and `@@ move` work
+  up to 10 MB.
 - On Windows, Git Bash reads `\\` as `\` in a command that another program passes to it as
   an argument, before `aed` is started. If old text is not found for that reason, put the
   command in a file and run that.

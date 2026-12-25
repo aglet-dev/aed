@@ -20,6 +20,7 @@ use crate::head::Head;
 use crate::indent::{self, Fit};
 use crate::json::{self, Lookup, New};
 use crate::markdown;
+use crate::moves::{self, Moved, Pending};
 use crate::nearest::{self, Nearest};
 use crate::problem::{Candidate, Code, Problem};
 use crate::report;
@@ -76,6 +77,12 @@ impl Source {
         self.xml.get_or_init(|| xml::parse(self.text())).as_ref()
     }
 
+    /// Whether a path in the input means this file.
+    pub fn is_called(&self, path: &str) -> bool {
+        let mut names = self.other_names.iter().chain([&self.shown]);
+        names.any(|name| is_same_path(Path::new(name), Path::new(path)))
+    }
+
     /// The function or type that a line is in.
     pub fn symbol_at(&self, line: usize) -> Option<&Symbol> {
         innermost(&self.parsed()?.symbols, line)
@@ -98,6 +105,23 @@ pub struct Hit {
     pub range: Range<usize>,
     /// Which of the patches of the file it is.
     pub patch: usize,
+    /// If the new text went to another place: `patch` is one of that file.
+    pub moved: Option<MovedTo>,
+}
+
+impl Hit {
+    /// Index of the file that has the new text.
+    pub fn target(&self) -> usize {
+        self.moved.as_ref().map_or(self.source, |to| to.source)
+    }
+}
+
+/// Where the new text of an edit is after a move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedTo {
+    pub source: usize,
+    /// Lines of the patch, from 0. `None` if the edit has deleted its text.
+    pub lines: Option<Range<usize>>,
 }
 
 /// What one edit does.
@@ -119,6 +143,7 @@ pub struct Plan {
     /// For each file, in order and without overlaps.
     pub patches: Vec<Vec<Patch>>,
     pub done: Vec<Done>,
+    pub moved: Vec<Moved>,
     pub warnings: Vec<String>,
 }
 
@@ -130,22 +155,25 @@ struct JsonFile {
     pending: BTreeMap<usize, (Vec<String>, json::Pending)>,
 }
 
-struct Planner<'a> {
-    sources: &'a [Source],
-    edits: &'a [Edit],
-    patches: Vec<Vec<Patch>>,
-    done: Vec<Done>,
+pub struct Planner<'a> {
+    pub sources: &'a [Source],
+    pub edits: &'a [Edit],
+    pub patches: Vec<Vec<Patch>>,
+    pub done: Vec<Done>,
+    /// Moves, which are made after all other edits.
+    pub moves: Vec<Pending>,
+    pub moved: Vec<Moved>,
     json: HashMap<usize, JsonFile>,
     /// Elements to add, by file and element.
     xml: BTreeMap<(usize, usize), Vec<(usize, Body)>>,
     /// Things that an edit gives a value to, by file.
     claimed: HashMap<(usize, String), usize>,
-    warnings: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
-type Failed = Vec<Problem>;
+pub type Failed = Vec<Problem>;
 
-fn one<T>(problem: Problem) -> Result<T, Failed> {
+pub fn one<T>(problem: Problem) -> Result<T, Failed> {
     Err(vec![problem])
 }
 
@@ -155,6 +183,8 @@ pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
         edits,
         patches: vec![Vec::new(); sources.len()],
         done: Vec::new(),
+        moves: Vec::new(),
+        moved: Vec::new(),
         json: HashMap::new(),
         xml: BTreeMap::new(),
         claimed: HashMap::new(),
@@ -173,7 +203,11 @@ pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
             problems.push(labelled(edit, Problem::usage(message.clone())));
             continue;
         }
-        let selected = match select(sources, &edit.target) {
+        let only = (edit.target == Target::Only && sources.len() > 1)
+            .then(|| moves::only_source(sources, &edit.op))
+            .flatten();
+        let selected = match only.map_or_else(|| select(sources, &edit.target), |one| Ok(vec![one]))
+        {
             Ok(selected) => selected,
             Err(problem) => {
                 problems.push(labelled(edit, problem));
@@ -213,6 +247,10 @@ pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
     }
     planner.finish_json(&mut problems);
     planner.finish_xml();
+    for one in &planner.moves {
+        used[one.goal()] = true;
+    }
+    planner.finish_moves(&mut problems);
     planner.order();
     problems.extend(planner.overlaps(edits));
     if !problems.is_empty() {
@@ -228,6 +266,7 @@ pub fn plan(sources: &[Source], edits: &[Edit]) -> Result<Plan, Vec<Problem>> {
     Ok(Plan {
         patches: planner.patches,
         done: planner.done,
+        moved: planner.moved,
         warnings: planner.warnings,
     })
 }
@@ -239,20 +278,14 @@ fn select(sources: &[Source], target: &Target) -> Result<Vec<usize>, Problem> {
         Target::Only => Err(Problem::usage(
             "which file is it for? With several files, put '@@ file PATH' or '@@ file *' before it",
         )),
-        Target::Path(path) => {
-            let is_meant = |source: &Source| {
-                let mut names = source.other_names.iter().chain([&source.shown]);
-                names.any(|name| is_same_path(Path::new(name), Path::new(path)))
-            };
-            match sources.iter().position(is_meant) {
-                Some(index) => Ok(vec![index]),
-                None => Err(Problem::new(
-                    Code::UndeclaredFile,
-                    "is not among the files of the command line; add it there",
-                )
-                .in_file(path)),
-            }
-        }
+        Target::Path(path) => match sources.iter().position(|source| source.is_called(path)) {
+            Some(index) => Ok(vec![index]),
+            None => Err(Problem::new(
+                Code::UndeclaredFile,
+                "is not among the files of the command line; add it there",
+            )
+            .in_file(path)),
+        },
     }
 }
 
@@ -335,12 +368,12 @@ fn describe(scope: &Scope) -> String {
     }
 }
 
-fn owner(name: &str) -> Option<&str> {
+pub fn owner(name: &str) -> Option<&str> {
     name.rsplit_once("::").map(|(owner, _)| owner)
 }
 
 /// Kinds that can take each other's place.
-fn group(kind: Kind) -> u8 {
+pub fn group(kind: Kind) -> u8 {
     match kind {
         Kind::Impl => 1,
         Kind::Extension => 2,
@@ -394,7 +427,7 @@ fn after_bracket(line: &str) -> Option<&str> {
 }
 
 /// Other code in the last line of a function, after its `}`.
-fn code_after(line: &str) -> Option<&str> {
+pub fn code_after(line: &str) -> Option<&str> {
     let after = after_bracket(line)?;
     let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let next = after.trim_start_matches([',', ';']).trim_start();
@@ -424,7 +457,7 @@ struct Match {
 }
 
 impl<'a> Planner<'a> {
-    fn document(&self, source: usize) -> Result<&'a Document, Failed> {
+    pub fn document(&self, source: usize) -> Result<&'a Document, Failed> {
         let source = &self.sources[source];
         source.document.as_ref().ok_or_else(|| {
             let message = "no such file; '@@ create' makes a new one";
@@ -432,7 +465,7 @@ impl<'a> Planner<'a> {
         })
     }
 
-    fn fail<T>(&self, source: usize, problem: Problem) -> Result<T, Failed> {
+    pub fn fail<T>(&self, source: usize, problem: Problem) -> Result<T, Failed> {
         one(problem.in_file(&self.sources[source].shown))
     }
 
@@ -443,6 +476,7 @@ impl<'a> Planner<'a> {
             source,
             range,
             patch: self.patches[source].len() - 1,
+            moved: None,
         };
         let done = self.done.last_mut().expect("an edit is being made");
         done.hits.push(hit);
@@ -487,6 +521,7 @@ impl<'a> Planner<'a> {
     fn one_file(&mut self, op: &Op, edit: usize, source: usize) -> Result<(), Failed> {
         match op {
             Op::Create(new) => self.create(edit, source, new),
+            Op::Move { .. } => self.start_move(edit, source, op),
             Op::Append(new) => {
                 let end = self.document(source)?.text().len();
                 let new = match new.as_slice() {
@@ -672,7 +707,7 @@ impl<'a> Planner<'a> {
     }
 
     /// `before` is what stands before a name in the input.
-    fn symbol(
+    pub fn symbol(
         &self,
         source: usize,
         name: &str,
@@ -693,7 +728,8 @@ impl<'a> Planner<'a> {
             };
             let instead = match before {
                 "in " => "give lines, as in 'in 40-80'",
-                _ => "use '@@ block'",
+                "@@ symbol " => "use '@@ block'",
+                _ => "use '@@ delete' and '@@ after' or '@@ append'",
             };
             let message = format!("cannot find '{name}' {what}; {instead}");
             return self.fail(source, Problem::usage(message));
@@ -1517,6 +1553,33 @@ impl<'a> Planner<'a> {
         self.fail(source, problem)
     }
 
+    /// What else is in the first or last line of a function or type, and would
+    /// go with it.
+    pub fn beside(&self, source: usize, symbol: &Symbol) -> Option<&'a str> {
+        let file = &self.sources[source];
+        let lines = file
+            .document
+            .as_ref()?
+            .line_range(symbol.start, symbol.end)?;
+        let is_apart = |other: &&Symbol| {
+            let is_beside = other.depth == symbol.depth
+                && other.signature_range != symbol.signature_range
+                && other.start <= symbol.end
+                && other.end >= symbol.start;
+            // The bracket at the end can be that of the type.
+            let has_more = || {
+                let count = |sign| file.text()[lines.clone()].matches(sign).count();
+                count('}') > count('{')
+            };
+            is_beside
+                || (other.depth < symbol.depth
+                    && (other.start == symbol.start || (other.end == symbol.end && has_more())))
+        };
+        let symbols = &file.parsed()?.symbols;
+        let mut listed = symbols.iter().filter(|other| other.kind != Kind::Block);
+        listed.find(is_apart).map(|other| other.name.as_str())
+    }
+
     /// Puts new code in place of a function or type. Comments and attributes
     /// above it stay, unless the new code starts with some.
     fn whole_symbol(
@@ -1537,31 +1600,12 @@ impl<'a> Planner<'a> {
         let before = new.iter().take_while(is_blank).count();
         let after = new.iter().rev().take_while(is_blank).count();
         let mut new = new[before..new.len() - after].to_vec();
-        // Something else in the same lines would go, too.
-        let is_apart = |other: &&Symbol| {
-            let is_beside = other.depth == symbol.depth
-                && other.signature_range != symbol.signature_range
-                && other.start <= symbol.end
-                && other.end >= symbol.start;
-            // The bracket at the end can be that of the type.
-            let has_more = || {
-                let count = |sign| text[lines.clone()].matches(sign).count();
-                count('}') > count('{')
-            };
-            is_beside
-                || (other.depth < symbol.depth
-                    && (other.start == symbol.start || (other.end == symbol.end && has_more())))
-        };
         let parsed = self.sources[source].parsed();
         let parsed = parsed.expect("the symbol was found");
         let has_hashes = matches!(parsed.language, Language::Python | Language::Ruby);
         let symbols = &parsed.symbols;
-        let mut listed = symbols.iter().filter(|other| other.kind != Kind::Block);
-        if let Some(other) = listed.find(is_apart) {
-            let message = format!(
-                "'{name}' shares a line with '{}'; use '@@ replace'",
-                other.name
-            );
+        if let Some(other) = self.beside(source, symbol) {
+            let message = format!("'{name}' shares a line with '{other}'; use '@@ replace'");
             return self.fail(source, Problem::usage(message));
         }
         // To where the old code stands.
@@ -2119,6 +2163,7 @@ impl<'a> Planner<'a> {
                         source,
                         range: piece.range,
                         patch: self.patches[source].len() - 1,
+                        moved: None,
                     };
                     self.hit(&piece.edits, &hit);
                 }
@@ -2373,6 +2418,7 @@ impl<'a> Planner<'a> {
                 source,
                 range,
                 patch: self.patches[source].len() - 1,
+                moved: None,
             };
             self.hit(&edits, &hit);
         }
@@ -2390,7 +2436,7 @@ impl<'a> Planner<'a> {
             *patches = order.iter().map(|index| patches[*index].clone()).collect();
             for done in &mut self.done {
                 let hits = done.hits.iter_mut();
-                for hit in hits.filter(|hit| hit.source == source) {
+                for hit in hits.filter(|hit| hit.target() == source) {
                     hit.patch = position[hit.patch];
                 }
             }

@@ -2,6 +2,8 @@
 
 pub mod batch;
 pub mod change;
+pub mod checks;
+pub mod code;
 pub mod document;
 pub mod guard;
 pub mod head;
@@ -10,6 +12,7 @@ pub mod json;
 pub mod kept;
 pub mod lines;
 pub mod markdown;
+pub mod moves;
 pub mod nearest;
 pub mod patch;
 pub mod plan;

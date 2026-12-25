@@ -355,22 +355,8 @@ fn git_can_undo_with_the_patch() {
 }
 
 #[test]
-fn help_and_mistakes_in_the_arguments() {
+fn mistakes_in_the_arguments() {
     let workspace = Workspace::with(&[("a.txt", b"a\n")]);
-    let output = workspace.run(&["--help"], "");
-    assert_eq!(output.exit, 0);
-    for part in [
-        "<<'AED'",
-        "@@ replace",
-        "@@ xcstrings",
-        "Exit codes",
-        "--mark",
-    ] {
-        assert!(output.out.contains(part), "{part}");
-    }
-    for line in output.out.lines() {
-        assert!(line.chars().count() <= 100, "{line}");
-    }
     let output = workspace.run(&["--version"], "");
     assert_eq!(output.out, format!("aed {}\n", env!("CARGO_PKG_VERSION")));
     let none: [&str; 0] = [];

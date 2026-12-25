@@ -65,6 +65,12 @@ fn is_there_or_replaced(path: &Path) -> bool {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return false;
     };
+    // That of a bare name is empty, which names no directory.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let name = name.to_string_lossy().to_lowercase();
     let middle = format!("-{name}.");
     fs::read_dir(parent).is_ok_and(|entries| {
@@ -259,5 +265,22 @@ impl Drop for Signals {
     fn drop(&mut self) {
         // SAFETY: as above.
         unsafe { SetConsoleCtrlHandler(None, 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_that_pass() {
+        // Tests run in the directory of the package.
+        for code in [ERROR_FILE_NOT_FOUND, ERROR_BAD_PATHNAME] {
+            let error = io::Error::from_raw_os_error(code as i32);
+            let directory = std::env::current_dir().unwrap();
+            assert!(is_passing(&error, Path::new("Cargo.toml")));
+            assert!(is_passing(&error, &directory.join("Cargo.toml")));
+            assert!(!is_passing(&error, Path::new("missing.toml")));
+        }
     }
 }

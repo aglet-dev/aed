@@ -3,12 +3,14 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::batch::Batch;
 use crate::change::Change;
+use crate::checks;
 use crate::document::{Charset, Document, LineEnding, MAX_BYTES};
 use crate::guard::{Guard, Target, marked_line, plain};
 use crate::kept::{self, Kind};
@@ -138,7 +140,7 @@ fn keep(request: &Request, data: &mut Data, work: Work) -> String {
         checked.is_err_and(|problem| is_barred(problem.code))
     };
     if data.problems.iter().any(|problem| is_barred(problem.code))
-        || batch.targets().any(is_barred_path)
+        || batch.targets().iter().any(|path| is_barred_path(path))
     {
         return String::new();
     }
@@ -199,9 +201,11 @@ fn keep(request: &Request, data: &mut Data, work: Work) -> String {
         let _ = match batch.keyword(*number) {
             // What a patch asks for, and aed does not do.
             Some("patch") => writeln!(lines, "{mark} drop {number}"),
-            Some(_) => {
+            Some(keyword) => {
                 let directive = batch.directive(*number).unwrap_or_default();
-                writeln!(lines, "{mark} edit {number}\n{mark} {directive}\n...")
+                // This one has no text.
+                let text = if keyword == "move" { "" } else { "\n..." };
+                writeln!(lines, "{mark} edit {number}\n{mark} {directive}{text}")
             }
             None => writeln!(lines, "{mark} edit {number}\n..."),
         };
@@ -660,6 +664,7 @@ fn undo(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>> {
     let plan = Plan {
         patches: Vec::new(),
         done: Vec::new(),
+        moved: Vec::new(),
         warnings: Vec::new(),
     };
     let start = format!("undid {id}");
@@ -781,7 +786,7 @@ fn read_input() -> Result<String, Vec<Problem>> {
     let mut input = io::stdin().lock();
     if input.is_terminal() {
         return Err(vec![Problem::usage(
-            "give the edits on standard input, as in: aed apply FILE <<'AED'. 'aed --help' shows how",
+            "give the edits on standard input, as in: aed apply FILE <<'AED'. 'aed skills apply' explains the edits",
         )]);
     }
     let mut bytes = Vec::new();
@@ -994,7 +999,8 @@ fn describe_edits(sources: &[Source], changes: &[Change], plan: &Plan) -> Vec<Ed
         .collect();
     let describe = |hit: &plan::Hit| {
         let source = &sources[hit.source];
-        let patch = &plan.patches[hit.source][hit.patch];
+        let target = hit.target();
+        let patch = &plan.patches[target][hit.patch];
         let document = source.document.as_ref();
         let line = |at: usize| document.map_or(1, |document| document.line_of(at));
         let (start, end) = (line(hit.range.start), line(hit.range.end));
@@ -1002,40 +1008,56 @@ fn describe_edits(sources: &[Source], changes: &[Change], plan: &Plan) -> Vec<Ed
         let new = patch.new.as_str();
         let inner = new.trim_start_matches([',', '\n']);
         let from = if new.contains('\n') {
-            starts[hit.source][hit.patch] + new.len() - inner.len()
+            starts[target][hit.patch] + new.len() - inner.len()
         } else {
-            starts[hit.source][hit.patch]
+            starts[target][hit.patch]
         };
         let to = from + inner.trim_end_matches('\n').len();
-        let text = &changes[hit.source].new_text;
+        let text = &changes[target].new_text;
         let new_line = |at: usize| {
             let before = &text.as_bytes()[..at.min(text.len())];
             before.iter().filter(|byte| **byte == b'\n').count() + 1
         };
         let is_empty = inner.is_empty();
+        let mut lines = (!is_empty).then(|| (new_line(from), new_line(to)));
+        if let Some(moved) = &hit.moved {
+            // Of a patch that another edit has made.
+            let first = new_line(starts[target][hit.patch]);
+            let of = |lines: &Range<usize>| (first + lines.start, first + lines.end - 1);
+            lines = moved.lines.as_ref().map(of);
+        }
         HitData {
             path: source.shown.clone(),
             start,
             end,
-            new_start: (!is_empty).then(|| new_line(from)),
-            new_end: (!is_empty).then(|| new_line(to)),
+            new_start: lines.map(|(start, _)| start),
+            new_end: lines.map(|(_, end)| end),
+            new_path: (target != hit.source).then(|| sources[target].shown.clone()),
             symbol: document
                 .and_then(|_| source.symbol_at(start))
                 .map(|symbol| symbol.name.clone()),
         }
     };
-    plan.done
-        .iter()
-        .map(|done| EditData {
+    let edits = plan.done.iter().map(|done| {
+        let hits: Vec<HitData> = done.hits.iter().take(MAX_HITS).map(describe).collect();
+        let mut moved = plan.moved.iter();
+        let moved = moved.find(|moved| moved.edit == done.index);
+        let lines = hits
+            .first()
+            .and_then(|hit| Some((hit.new_start?, hit.new_end?)));
+        let moved = moved.zip(lines);
+        EditData {
             index: done.index,
             input_line: (done.line > 0).then_some(done.line),
             op: done.keyword,
             expected: done.expected,
-            hits: done.hits.iter().take(MAX_HITS).map(describe).collect(),
             total_hits: done.hits.len(),
             indentation_adjusted: done.is_indented,
-        })
-        .collect()
+            moved: moved.map(|(moved, lines)| checks::check(moved, changes, lines)),
+            hits,
+        }
+    });
+    edits.collect()
 }
 
 fn write_all(
@@ -1153,7 +1175,8 @@ fn finish(
         }
         report::limit_diffs(&mut data.files, request.max_chars)
     } else {
-        let body = report::body(changes, &notes, request.max_chars);
+        let moves = moved_lines(plan, data);
+        let body = report::body(changes, &notes, &moves, request.max_chars);
         let count = changes.iter().filter(|change| change.is_changed()).count();
         let undo = undo.map_or(String::new(), |id| format!(" (undo: {id})"));
         let _ = match count {
@@ -1168,6 +1191,12 @@ fn finish(
         };
         text += &body.text;
         for (done, edit) in plan.done.iter().zip(&data.edits) {
+            if let Some(moved) = &edit.moved {
+                let _ = writeln!(text, "edit {}: {}", done.index, moved.summary());
+                for note in moved.notes() {
+                    let _ = writeln!(text, "check: {note}");
+                }
+            }
             // Says how far a block reaches, since only its ends were given.
             if done.keyword == "block" {
                 for hit in &edit.hits {
@@ -1212,6 +1241,28 @@ fn finish(
     }
     push_warnings(&mut text, &data.warnings);
     text
+}
+
+/// For each file, the lines that moves have taken away and put there.
+fn moved_lines(plan: &Plan, data: &Data) -> Vec<report::Moves> {
+    let mut files: Vec<report::Moves> = Vec::new();
+    files.resize_with(data.files.len(), report::Moves::default);
+    for moved in &plan.moved {
+        let mut edits = data.edits.iter().filter(|edit| edit.index == moved.edit);
+        let Some(made) = edits.next().and_then(|edit| edit.moved.as_ref()) else {
+            continue;
+        };
+        let goal = match moved.source == moved.to {
+            true => format!(" to line {}", made.new_start),
+            false => format!(" to {}:{}", made.new_path, made.new_start),
+        };
+        let gone = moved.gone.iter().map(|lines| (lines.clone(), goal.clone()));
+        files[moved.source].gone.extend(gone);
+        if moved.is_verbatim {
+            files[moved.to].same.push(made.new_start - 1..made.new_end);
+        }
+    }
+    files
 }
 
 /// What is unusual about a file.
