@@ -194,7 +194,7 @@ pub fn check(moved: &Moved, changes: &[Change], (start, end): (usize, usize)) ->
         return data;
     }
     let name = last(&moved.name);
-    let Some(new) = Side::new(to) else {
+    let Some(mut new) = Side::new(to) else {
         return data;
     };
     let place = bytes_of(new.text(), start, end);
@@ -237,13 +237,24 @@ pub fn check(moved: &Moved, changes: &[Change], (start, end): (usize, usize)) ->
         }
     }
     let is_shared = is_shared(language, &from.shown, &to.shown);
+    // What only another module of the file imports does not count.
+    new.imports.retain(|import| {
+        let module = import.module.as_ref();
+        module.is_none_or(|module| module.contains(&place.start))
+    });
     let is_missing = |used: &&&str| !new.imports_name(used) && !new.defined.contains(**used);
     let statements: HashSet<String> = new
         .imports
         .iter()
         .map(|import| new.statement(import))
         .collect();
-    let old_imports = old.imports();
+    let first = moved.parts.first().map_or(1, |(start, _)| *start);
+    let first = bytes_of(&from.old_text, first, first).start;
+    let mut old_imports = old.imports();
+    old_imports.retain(|import| {
+        let module = import.module.as_ref();
+        module.is_none_or(|module| module.contains(&first))
+    });
     for import in &old_imports {
         let names = used.iter().filter(is_missing);
         let names = names.filter(|used| import.names.iter().any(|name| name == **used));
@@ -302,11 +313,11 @@ pub fn check(moved: &Moved, changes: &[Change], (start, end): (usize, usize)) ->
         return data;
     }
     let is_bound = rest.imports_name(name);
-    let uses = all.iter().filter(|(other, _)| *other == name);
+    let uses = rest.code.uses(name);
     if !is_bound && !rest.defined.contains(name) && !is_shared && !rest.sees(to) {
-        data.still_used = rest.lines(uses.map(|(_, at)| *at));
+        data.still_used = rest.lines(uses.iter().copied());
     }
-    let is_needed = is_bound || all.iter().any(|(other, _)| *other == name);
+    let is_needed = is_bound || !uses.is_empty();
     data.is_private = is_needed && is_private(to, name, (start, end), language);
     data
 }

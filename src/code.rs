@@ -41,6 +41,8 @@ pub struct Import {
     pub range: Range<usize>,
     /// What it makes known in this file. Empty if the statement does not say.
     pub names: Vec<String>,
+    /// The module within the file, such as that of the tests, that alone has it.
+    pub module: Option<Range<usize>>,
 }
 
 /// How a line starts.
@@ -91,6 +93,28 @@ fn is_member(node: &Node) -> bool {
             node.kind(),
             "field_identifier" | "private_property_identifier" | "property_identifier"
         )
+}
+
+/// The innermost module of Rust that the node is in.
+fn module_of(node: &Node) -> Option<Range<usize>> {
+    let mut parents = std::iter::successors(node.parent(), Node::parent);
+    let module = parents.find(|parent| parent.kind() == "mod_item")?;
+    Some(module.byte_range())
+}
+
+/// Whether a variable or parameter gets its name here.
+fn is_variable(node: &Node) -> bool {
+    node.parent().is_some_and(|parent| {
+        let is_in = |field| parent.child_by_field_name(field) == Some(*node);
+        let kind = parent.kind();
+        is_in("pattern")
+            || is_in("left")
+            || (is_in("name") && (kind.contains("declarator") || kind.contains("parameter")))
+            || matches!(
+                kind,
+                "closure_parameters" | "formal_parameters" | "lambda_parameters" | "parameters"
+            )
+    })
 }
 
 /// Calls `visit` for each node, outer ones first. If that says no, what is in
@@ -225,6 +249,27 @@ impl<'a> Code<'a> {
         self.leaves(within, |node| is_name(node) && !self.is_part(node))
     }
 
+    /// Where code uses a name that the file does not have at its top. If there
+    /// are variables of that name, only calls are sure to mean something else.
+    pub fn uses(&self, name: &str) -> Vec<usize> {
+        let mut has_variable = false;
+        let mut places = Vec::new();
+        for (_, at) in self.leaves(0..self.text.len(), |node| {
+            is_name(node) && !self.is_part(node) && self.of_node(node) == name
+        }) {
+            let node = self
+                .tree
+                .root_node()
+                .descendant_for_byte_range(at, at + name.len());
+            has_variable |= node.is_some_and(|node| is_variable(&node));
+            places.push(at);
+        }
+        if has_variable {
+            places.retain(|at| self.text[at + name.len()..].starts_with('('));
+        }
+        places
+    }
+
     /// Every place of a name, members included.
     pub fn mentions(&self, name: &str) -> Vec<usize> {
         let found = self.leaves(0..self.text.len(), |node| {
@@ -291,6 +336,7 @@ impl<'a> Code<'a> {
             imports.extend(specs.iter().map(|node| Import {
                 range: node.start_byte()..node.start_byte() + self.of_node(node).trim_end().len(),
                 names: self.bound(node),
+                module: module_of(node),
             }));
             false
         });

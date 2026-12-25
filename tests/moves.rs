@@ -756,3 +756,32 @@ fn real_code_keeps_all_of_its_lines() {
     }
     assert!(count > 50, "{count}");
 }
+
+#[test]
+fn what_only_looks_alike_is_not_said() {
+    let (_, _, output) = between(
+        (
+            "a.rs",
+            "fn size(a: &str) -> usize {\n    a.len()\n}\n\nfn b(a: &A) {\n    let size = c::size(a);\n    d(size, a.size);\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use x::Y;\n}\n",
+        ),
+        ("b.rs", None),
+        "@@ file a.rs\n@@ move size to b.rs\n",
+    );
+    assert!(!output.text().contains("check:"), "{}", output.text());
+
+    // A call is one all the same, and the import of the tests is only theirs.
+    let (_, _, output) = between(
+        (
+            "a.rs",
+            "use x::Y;\n\nfn size(a: Y) -> usize {\n    a.len()\n}\n\nfn b(size: usize) {\n    size;\n}\n\nfn c() {\n    size(1);\n}\n",
+        ),
+        (
+            "b.rs",
+            Some("fn d() {}\n\n#[cfg(test)]\nmod tests {\n    use x::Y;\n}\n"),
+        ),
+        "@@ file a.rs\n@@ move size to b.rs\n",
+    );
+    let text = output.text();
+    assert!(text.contains("uses size at line 8,"), "{text}");
+    assert!(text.contains("use x::Y;"), "{text}");
+}
