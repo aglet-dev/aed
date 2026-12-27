@@ -70,7 +70,7 @@ number of matches than expected; 4 file changed meanwhile; 5 writing failed, all
 
 - Read code and history with `ard`, change files with `aed`, build and test with `ash run`.
 - Call `ard` and `aed` directly, not through `ash run`, and do not pipe a build or test into `ard`: `ash` keeps the exit code and the whole log.
-- After a change, test in the same call: `aed apply FILE <<'AED' && ash again`.
+- After a change, test in the same call: `aed apply FILE <<'AED' && ash run -- cargo test`.
 
 ## Options of every command
 

@@ -70,7 +70,7 @@ macOS in the table are those that the programs are built for. Those before 15 ar
 On Linux and macOS:
 
 ```sh
-version=0.3.1
+version=0.4.0
 case "$(uname -sm)" in
   "Linux x86_64") target=x86_64-unknown-linux-musl ;;
   "Linux aarch64") target=aarch64-unknown-linux-musl ;;
@@ -87,7 +87,7 @@ mkdir -p ~/.local/bin
 mv "aed-$version-$target/aed" ~/.local/bin/
 ```
 
-On Windows, compare the output of `Get-FileHash aed-0.3.1-x86_64-pc-windows-msvc.zip` with
+On Windows, compare the output of `Get-FileHash aed-0.4.0-x86_64-pc-windows-msvc.zip` with
 the line in `SHA256SUMS`, unpack the file and move `aed.exe` to a directory on `PATH`.
 
 `~/.local/bin` has to be on `PATH`. If `aed --version` is not found, add
@@ -262,7 +262,7 @@ to undo: aed undo q9a7v ../api/src/a.rs --root ../api
 ```
 
 - **Names** come from [ash](https://github.com/aglet-dev/ash), or from
-  [ard](https://github.com/aglet-dev/ard) if it has `ard bind`. They belong to one session.
+  [ard](https://github.com/aglet-dev/ard) 0.10.0 or newer (`ard bind`). They belong to one session.
   `aed` only asks for them, and only if a path starts with one. They work wherever a path does,
   also in `@@ file` and `@@ move`, and in `aed retry` and `aed undo`.
 - **A name needs no `--root`.** Somebody has chosen the directory with `bind`, and `@lib` in the
