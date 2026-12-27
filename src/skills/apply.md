@@ -31,6 +31,7 @@ one are its text, exactly as they are, empty ones too: put no empty line between
 ## Edits of text
 
 - `@@ file PATH`: the file of the edits below; `*` is all of them. Not needed for one file.
+  Write it as on the command line, such as `@lib/src/a.rs` for a directory with a name.
 - `@@ replace`: old text, then `@@ with` and the new text. Text can start or end within a
   line. Nothing after `@@ with` deletes the old text.
 - `@@ delete`: text to delete. Whole lines go without leaving an empty one.

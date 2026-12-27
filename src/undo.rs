@@ -63,6 +63,9 @@ pub struct FileRecord {
 pub struct Record {
     version: u32,
     pub directory: PathBuf,
+    /// That of `--root`, if it was given.
+    #[serde(default)]
+    pub root: Option<PathBuf>,
     pub files: Vec<FileRecord>,
     #[serde(skip)]
     old: Vec<u8>,
@@ -83,6 +86,7 @@ impl Record {
         Self {
             version: VERSION,
             directory,
+            root: None,
             files: Vec::new(),
             old: Vec::new(),
         }

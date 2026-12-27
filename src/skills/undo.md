@@ -12,6 +12,8 @@ aed undo ID src/a.rs src/b.rs
 ```
 
 - Name all files of the change. If one is missing, the message has the whole command.
+- If it needs options as well, such as `--root`, the change ends with `to undo:` and the whole
+  command.
 - Files that the change has made are removed.
 - If a file was changed since, nothing is undone. If that was `aed`, the message has the
   command that takes the later change back first.

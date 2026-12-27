@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use crate::names;
 use crate::problem::{Code, Problem};
 use crate::store;
 
@@ -73,11 +74,15 @@ pub struct Target {
     pub is_linked: bool,
     /// Other paths of the same file that were given.
     pub other_names: Vec<String>,
+    /// The name of a directory that the path starts with, and that directory.
+    pub name: Option<(String, PathBuf)>,
 }
 
 #[derive(Debug)]
 pub struct Guard {
     root: PathBuf,
+    /// Someone has said which directory it is. Then names open no other one.
+    is_root_given: bool,
     working_directory: PathBuf,
     allows_generated: bool,
 }
@@ -90,6 +95,7 @@ impl Guard {
         };
         let here = Path::new(".");
         let working_directory = fs::canonicalize(here).map_err(|error| failed(here, error))?;
+        let is_root_given = root.is_some();
         let root = match root {
             Some(root) => {
                 let found = fs::canonicalize(root).map_err(|error| failed(root, error))?;
@@ -105,6 +111,7 @@ impl Guard {
         };
         Ok(Self {
             root,
+            is_root_given,
             working_directory,
             allows_generated,
         })
@@ -123,22 +130,29 @@ impl Guard {
 
     fn check_shown(&self, path: &Path) -> Result<Target, Problem> {
         self.check_name(path)?;
-        let real = resolve(path)?;
+        let named = names::find(path)?;
+        let whole = named.as_ref().map_or(path, |named| &named.whole);
+        let real = resolve(whole)?;
         self.check_name(&real)?;
-        if !real.starts_with(&self.root) {
-            let root = plain(&self.root);
+        // Whoever gives a file by a name means that directory. This allows no
+        // more than `--root` would, and only for this file.
+        let of_name = named.as_ref().filter(|_| !self.is_root_given);
+        let is_in_name = of_name.is_some_and(|named| real.starts_with(&named.directory));
+        if !real.starts_with(&self.root) && !is_in_name {
+            let root = plain(of_name.map_or(&self.root, |named| &named.directory));
             return Err(Problem::new(
                 Code::OutsideRoot,
                 format!("is outside of {}, where aed may write", root.display()),
             ));
         }
-        let direct = self.working_directory.join(path);
+        let direct = self.working_directory.join(whole);
         let is_linked = normalized(&direct).is_none_or(|direct| direct != real);
         Ok(Target {
             shown: path.to_string_lossy().into_owned(),
             real,
             is_linked,
             other_names: Vec::new(),
+            name: named.map(|named| (named.name, named.directory)),
         })
     }
 
@@ -194,6 +208,12 @@ fn holds_secrets(name: &str) -> bool {
     is_env && !EXAMPLES.iter().any(|end| name.ends_with(end))
 }
 
+/// The file that a path means, whether it may be edited or not.
+pub fn real(path: &Path) -> Option<PathBuf> {
+    let named = names::find(path).ok()?;
+    resolve(named.as_ref().map_or(path, |named| &named.whole)).ok()
+}
+
 /// The path without symbolic links. The file need not exist, nor the
 /// directories that it would be in.
 fn resolve(path: &Path) -> Result<PathBuf, Problem> {
@@ -238,9 +258,12 @@ fn normalized(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Whether two paths as they were written name the same file.
+/// Whether two paths as they were written name the same file. `@lib/a.rs` can
+/// be in another directory than `./@lib/a.rs`.
 pub fn is_same_path(a: &Path, b: &Path) -> bool {
-    a == b || normalized(a).is_some_and(|a| normalized(b) == Some(a))
+    let has_name = |path| names::split(path).is_some();
+    let is_equal = || normalized(a).is_some_and(|a| normalized(b) == Some(a));
+    a == b || has_name(a) == has_name(b) && is_equal()
 }
 
 /// Without the prefix that Windows gives to resolved paths.
@@ -352,6 +375,7 @@ mod tests {
     fn guard() -> Guard {
         Guard {
             root: "/w".into(),
+            is_root_given: false,
             working_directory: "/w".into(),
             allows_generated: false,
         }
@@ -413,5 +437,8 @@ mod tests {
     fn paths_as_written() {
         assert!(is_same_path(Path::new("./a/b"), Path::new("a/c/../b")));
         assert!(!is_same_path(Path::new("a"), Path::new("b")));
+        assert!(is_same_path(Path::new("@lib/./a"), Path::new("@lib/a")));
+        assert!(!is_same_path(Path::new("./@lib/a"), Path::new("@lib/a")));
+        assert!(!is_same_path(Path::new("a"), Path::new("@lib/../a")));
     }
 }
