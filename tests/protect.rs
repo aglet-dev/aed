@@ -113,7 +113,8 @@ fn files_with_secrets_are_never_opened() {
         command.args([
             "-f",
             "-e",
-            "trace=open,openat,openat2,creat,link,linkat,rename,renameat,renameat2,read",
+            // With a `?`, those that ARM64 does not have are left out there.
+            "trace=?open,openat,openat2,?creat,?link,linkat,?rename,?renameat,renameat2,read",
         ]);
         command
             .arg("-o")

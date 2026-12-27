@@ -18,6 +18,7 @@ on:
       - .cargo/**
       - Cargo.toml
       - release-notes/**
+      - scripts/try-package.sh
       - vendor/**
 
 permissions:
@@ -78,6 +79,8 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-26.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-26.04-arm, target: aarch64-unknown-linux-musl }
           - { os: macos-latest, target: aarch64-apple-darwin }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
@@ -97,6 +100,14 @@ jobs:
       # The grammars are C code.
       - if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # The usual linker marks functions that are only used if the system has
+      # them as needed, and then the program does not start with glibc 2.34. The
+      # LLD that comes with Rust does not. On x86_64, Rust uses it by itself.
+      - if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          lld=$(rustc --print sysroot)/lib/rustlib/$TARGET/bin/gcc-ld
+          test -x "$lld/ld.lld"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-B$lld" >> "$GITHUB_ENV"
       - run: cargo build --release --locked --target "$TARGET"
       - name: Pack
         run: |
@@ -121,17 +132,42 @@ jobs:
           else
             tar -xzf "../dist/$NAME.tar.gz"
           fi
-          test "$("$NAME/aed" --version | tr -d '\r')" = "aed $VERSION"
-          test -s "$NAME/README.md"
-          printf 'one\r\ntwo' > a.txt
-          "$NAME/aed" apply a.txt <<'AED' | tee output
-          @@ replace
-          two
-          @@ with
-          $2
-          AED
-          grep -q '^applied 1 edit in 1 file' output
-          printf 'one\r\n$2' | cmp - a.txt
+          sh ../scripts/try-package.sh "$NAME" "$VERSION"
+      # What the README says about old systems has to hold for the package.
+      - name: Check the oldest system
+        if: runner.os != 'Windows'
+        run: |
+          aed="try/$NAME/aed"
+          try_in() {
+            docker run --rm -v "$PWD/try/$NAME:/package:ro" -v "$PWD/scripts:/scripts:ro" \
+              "$1" sh /scripts/try-package.sh /package "$VERSION"
+          }
+          oldest_macos() {
+            otool -l "$aed" | awk '
+              /LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX/ { found = 1 }
+              found && ($1 == "minos" || $1 == "version") { print $2; exit }'
+          }
+          case "$TARGET" in
+            *-linux-gnu)
+              # A weak version is not needed: Rust only uses these functions if the
+              # system has them.
+              glibc=$(readelf -VW "$aed" | sed -n 's/.*Name: \(GLIBC_[0-9.]*\) *Flags: none.*/\1/p' |
+                sort -Vu | tail -n 1)
+              echo "needs $glibc"
+              test "$(printf '%s\n' "$glibc" GLIBC_2.34 | sort -V | tail -n 1)" = GLIBC_2.34
+              # Has glibc 2.34.
+              try_in almalinux:9
+              ;;
+            *-linux-musl)
+              # Needs no library, so the C library of the system does not matter.
+              readelf -d "$aed" | tee dynamic
+              if grep NEEDED dynamic; then exit 1; fi
+              try_in alpine:3
+              try_in debian:11
+              ;;
+            aarch64-apple-darwin) test "$(oldest_macos | tee /dev/stderr)" = 11.0 ;;
+            x86_64-apple-darwin) test "$(oldest_macos | tee /dev/stderr)" = 10.12 ;;
+          esac
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.NAME }}
@@ -149,7 +185,7 @@ jobs:
           merge-multiple: true
       - run: |
           cd dist
-          test "$(ls | wc -l)" = 5
+          test "$(ls | wc -l)" = 7
           sha256sum aed-* | tee SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:

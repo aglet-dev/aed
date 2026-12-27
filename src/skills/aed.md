@@ -39,6 +39,17 @@ aed undo ID src/a.rs src/b.rs        # take a change back
 
 `aed skills COMMAND` prints everything about one of them.
 
+## Files in another repository
+
+```sh
+aed replace 'old' 'new' @lib/src/a.rs    # after: ash bind lib ../lib
+aed apply ../lib/src/a.rs --root .. <<'AED'
+```
+
+`@lib` is a directory that `ash bind` or `ard bind` has given a name. Files can be named like
+that everywhere, also in `@@ file` and `@@ move`, and need no `--root`. If a change needs more
+than its ID to be taken back, the last line has the command: `to undo: ...`.
+
 ## How to work with it
 
 - Name every file on the command line. With only one, `@@ file` is not needed.
@@ -54,6 +65,12 @@ aed undo ID src/a.rs src/b.rs        # take a change back
 Exit codes: 0 done; 1 text not found; 2 mistake in the input or a protected file; 3 other
 number of matches than expected; 4 file changed meanwhile; 5 writing failed, all restored;
 6 writing failed, not all restored. Nothing was written unless it is 0 or 6.
+
+## With the other two, if they are installed
+
+- Read code and history with `ard`, change files with `aed`, build and test with `ash run`.
+- Call `ard` and `aed` directly, not through `ash run`, and do not pipe a build or test into `ard`: `ash` keeps the exit code and the whole log.
+- After a change, test in the same call: `aed apply FILE <<'AED' && ash run -- cargo test`.
 
 ## Options of every command
 

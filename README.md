@@ -39,9 +39,11 @@ src/main.rs | +1 -0
   mark, the end of the file, permissions, owner and access lists.
 
 It is the counterpart of [ard](https://github.com/aglet-dev/ard), which reads code within
-a character budget.
+a character budget. [ash](https://github.com/aglet-dev/ash) runs builds and tests. Each works
+without the other two.
 
-**Status: early release.** Input and output may still change before 1.0.
+**Status:** `aed` supports Linux and macOS, on x86_64 and ARM64. There is a package for
+Windows as well. Input and output may still change before 1.0.
 
 ## Installing
 
@@ -49,21 +51,32 @@ Download the package for your system from the
 [releases](https://github.com/aglet-dev/aed/releases). It holds one program that needs
 nothing else.
 
-| System | Package |
-| :-- | :-- |
-| Linux, x86_64 | `x86_64-unknown-linux-musl.tar.gz`, for every distribution |
-| macOS, Apple silicon | `aarch64-apple-darwin.tar.gz` |
-| macOS, Intel | `x86_64-apple-darwin.tar.gz` |
-| Windows, x86_64 | `x86_64-pc-windows-msvc.zip` |
+| System | Package | Runs on |
+| :-- | :-- | :-- |
+| Linux, x86_64 | `x86_64-unknown-linux-musl.tar.gz` | Every distribution |
+| Linux, ARM64 | `aarch64-unknown-linux-musl.tar.gz` | Every distribution |
+| macOS, Apple silicon | `aarch64-apple-darwin.tar.gz` | macOS 11 or newer |
+| macOS, Intel | `x86_64-apple-darwin.tar.gz` | macOS 10.12 or newer |
+| Windows, x86_64 | `x86_64-pc-windows-msvc.zip` | |
 
-There is also a `x86_64-unknown-linux-gnu` package. It needs glibc 2.43, as in Ubuntu
-26.04, and has no advantage otherwise.
+For Linux, there are also `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. They
+need glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 or RHEL 9, and have no advantage
+otherwise.
+
+All tests run on each of these systems before a release: on Ubuntu, Windows and macOS 15 or
+newer. The Linux packages are also tried on Alpine, Debian 11 and AlmaLinux 9. The versions of
+macOS in the table are those that the programs are built for. Those before 15 are not tested.
 
 On Linux and macOS:
 
 ```sh
-version=0.3.0
-target=x86_64-unknown-linux-musl   # or the one for your Mac
+version=0.4.0
+case "$(uname -sm)" in
+  "Linux x86_64") target=x86_64-unknown-linux-musl ;;
+  "Linux aarch64") target=aarch64-unknown-linux-musl ;;
+  "Darwin arm64") target=aarch64-apple-darwin ;;
+  "Darwin x86_64") target=x86_64-apple-darwin ;;
+esac
 url=https://github.com/aglet-dev/aed/releases/download/v$version
 curl -fLO "$url/aed-$version-$target.tar.gz"
 curl -fLO "$url/SHA256SUMS"
@@ -74,7 +87,7 @@ mkdir -p ~/.local/bin
 mv "aed-$version-$target/aed" ~/.local/bin/
 ```
 
-On Windows, compare the output of `Get-FileHash aed-0.3.0-x86_64-pc-windows-msvc.zip` with
+On Windows, compare the output of `Get-FileHash aed-0.4.0-x86_64-pc-windows-msvc.zip` with
 the line in `SHA256SUMS`, unpack the file and move `aed.exe` to a directory on `PATH`.
 
 `~/.local/bin` has to be on `PATH`. If `aed --version` is not found, add
@@ -132,6 +145,7 @@ and `@@ replace all` changes every match.
 Nothing is written unless every edit matches. If it fails, do not send all of it
 again: run the `aed retry` command that it prints, with only the correction.
 To move a function or type, use `@@ move` instead of typing it again.
+For another repository, name it once with `ash bind lib ../lib`, then use `@lib/src/a.rs`.
 One short change: `aed replace 'old' 'new' file`. Run `aed skills apply` once for the
 other edits, such as new files, and `aed --help` for the other commands.
 ````
@@ -223,10 +237,47 @@ result without writing it.
 | Option | Meaning |
 | :-- | :-- |
 | `--json` | One JSON object as output |
-| `--root DIR` | The directory that all files have to be in, instead of the current one |
+| `--root DIR` | The directory that all files have to be in, instead of the current one and those with a [name](#files-in-other-directories) |
 | `--allow-generated` | Edit lock files and generated files |
 | `--encoding NAME` | Encoding of files that are not UTF-8 or UTF-16, such as `gbk` |
 | `--max-chars N` | Characters of changed lines to print, 2000 by default. Also `AED_MAX_CHARS` |
+
+### Files in other directories
+
+`aed` changes files in the current directory. For others, there are two ways:
+
+```console
+$ ash bind lib ../lib                                 # once
+$ aed replace 'limit = 200' 'limit = 100' @lib/src/a.rs
+applied 1 edit in 1 file, +1 -1 (undo: k3f9m)
+@lib/src/a.rs | +1 -1 | @lib is /home/me/lib
+  12 - let limit = 200;
+  12 + let limit = 100;
+$ aed replace 'limit = 200' 'limit = 100' ../api/src/a.rs --root ../api
+applied 1 edit in 1 file, +1 -1 (undo: q9a7v)
+../api/src/a.rs | +1 -1
+  12 - let limit = 200;
+  12 + let limit = 100;
+to undo: aed undo q9a7v ../api/src/a.rs --root ../api
+```
+
+- **Names** come from [ash](https://github.com/aglet-dev/ash), or from
+  [ard](https://github.com/aglet-dev/ard) 0.10.0 or newer (`ard bind`). They belong to one session.
+  `aed` only asks for them, and only if a path starts with one. They work wherever a path does,
+  also in `@@ file` and `@@ move`, and in `aed retry` and `aed undo`.
+- **A name needs no `--root`.** Somebody has chosen the directory with `bind`, and `@lib` in the
+  command says that it is meant. It allows this directory only, and only for files given with the
+  name: `@lib/../x` is refused, and so are a link that leads out of it and `../lib/a.rs`.
+  [Protected files](#protected-files) stay protected.
+- **`--root` is a limit for names, too.** With it, files have to be in that directory, however
+  they are given.
+- **A name that is not known is an error,** and no new directory. So is one that `ash` and `ard`
+  have for different directories, and one for a directory that is gone. If a name has moved to
+  another directory since, `aed retry` and `aed undo` say so and change nothing.
+- If there is something called `@lib` in the current directory, write `./@lib/a.rs` for it. As long as
+  no directory has that name, `@types/a.ts` works without it.
+- A rule such as `Bash(aed replace *)` allows changes in directories with a name, as it does with
+  `--root`. The output says once which directory each name stands for.
 
 ### Moving code
 
@@ -403,6 +454,8 @@ written unless the code is 0 or 6.
 Every change prints an id. `aed undo k3f9m src/limits.rs src/main.rs` puts the files back as
 they were before it, byte by byte, and removes files that it made.
 
+- If it needs an option as well, such as `--root`, the change ends with a line that has the whole
+  command, after `to undo:`.
 - All files of the change have to be named. If you leave some out, or do not know the id any
   more, the message has the whole command: try `aed undo src/main.rs`.
 - **If a file was changed since, nothing is undone,** by whomever it was. If that was `aed`, the
@@ -441,7 +494,7 @@ file has there. `data.undo` and `data.retry` are commands as lists of arguments,
 
 | File | Can it be allowed? |
 | :-- | :-- |
-| Anything outside of the current directory, also through a symbolic link | `--root DIR` |
+| Anything outside of the current directory, also through a symbolic link | `--root DIR`, or a [name](#files-in-other-directories) for the directory |
 | Anything in `.git` or `.jj` | No |
 | `.env`, `.env.*`, `*.env`, `.envrc`, also with a `~` at the end, except examples such as `.env.example` | No |
 | Lock files such as `Cargo.lock`, `package-lock.json`, `go.sum` or any `*.lock` | `--allow-generated` |

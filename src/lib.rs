@@ -13,6 +13,7 @@ pub mod kept;
 pub mod lines;
 pub mod markdown;
 pub mod moves;
+pub mod names;
 pub mod nearest;
 pub mod patch;
 pub mod plan;
