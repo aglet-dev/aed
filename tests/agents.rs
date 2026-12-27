@@ -1346,6 +1346,22 @@ fn newer_work_is_never_overwritten() {
     assert!(!workspace.path("c.txt").exists());
 }
 
+/// The new element goes where the deleted one was, also by way of `retry`.
+#[test]
+fn xml_that_is_added_and_deleted_can_be_corrected_and_undone() {
+    let xml = "<r>\n  <a/>\n  <b/>\n</r>\n";
+    let workspace = Workspace::with(&[("a.xml", xml.as_bytes())]);
+    let input = "@@ xml add /r\n<c/>\n@@ xml delete /r/x\n";
+    let failed = workspace.apply(&["a.xml"], input);
+    let args = workspace.retry_args(&failed);
+    let done = workspace.run(&args, "@@ edit 2\n@@ xml delete /r/b\n");
+    assert_eq!(done.exit, 0, "{}", done.text());
+    assert_eq!(workspace.text("a.xml"), "<r>\n  <a/>\n  <c/>\n</r>\n");
+    let undone = undo(&workspace, &done, &["a.xml"]);
+    assert_eq!(undone.exit, 0, "{}", undone.text());
+    assert_eq!(workspace.text("a.xml"), xml);
+}
+
 #[test]
 fn undo_names_all_its_files() {
     let workspace = Workspace::with(&[("a.txt", b"a\n"), ("b.txt", b"b\n"), ("c.txt", b"c\n")]);

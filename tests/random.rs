@@ -786,14 +786,16 @@ fn xml() {
         let mut input = String::new();
         let mut touched: Vec<Vec<usize>> = Vec::new();
         let mut removed: Vec<Vec<usize>> = Vec::new();
-        for _ in 0..=random.below(3) {
+        // Those that only get something new.
+        let mut added: Vec<Vec<usize>> = Vec::new();
+        for _ in 0..=random.below(5) {
             let path = paths[random.below(paths.len())].clone();
-            if touched
-                .iter()
-                .any(|other| other.starts_with(&path) || path.starts_with(other))
-            {
+            let of_others = touched.iter().filter(|other| !added.contains(*other));
+            if of_others.clone().any(|other| path.starts_with(other)) || added.contains(&path) {
                 continue;
             }
+            // Then something can only be added around what is changed.
+            let is_around = touched.iter().any(|other| other.starts_with(&path));
             let old = node_at(&mut original.clone(), &path).clone();
             let id = &old.attributes[0].1;
             // By attribute from anywhere, or by position from the top.
@@ -814,7 +816,7 @@ fn xml() {
                 }
             };
             let new_text = random.pick(&TEXTS);
-            match random.below(6) {
+            match if is_around { 1 } else { random.below(6) } {
                 0 if old.children.is_empty() => {
                     input += &format!("@@ xml text {show}\n{new_text}\n");
                     node_at(&mut tree, &path).text = new_text.to_owned();
@@ -830,6 +832,7 @@ fn xml() {
                         continue;
                     }
                     node_at(&mut tree, &path).children.push(new);
+                    added.push(path.clone());
                 }
                 2 if !path.is_empty() => {
                     // Marked now and removed at the end: the others keep their
@@ -894,6 +897,105 @@ fn xml() {
                 "case {case}\n{before}\n{input}\n{found}"
             );
         }
+    }
+}
+
+/// Elements are deleted from and added to the same one, in any order. Here the
+/// expected text is known to the byte.
+#[test]
+fn xml_of_one_parent() {
+    let element = |random: &mut Random, name: &str, on_lines: bool| match random.below(4) {
+        0 => format!("<{name}/>"),
+        1 if on_lines => format!("<{name}>\n    <i/>\n  </{name}>"),
+        2 if on_lines => format!("<{name}\n    k=\"1\">x</{name}>"),
+        _ => format!("<{name}>x</{name}>"),
+    };
+    for case in 0..cases() {
+        let random = &mut Random::new(case);
+        let on_lines = random.chance(70);
+        let line_break = random.pick(&["\n", "\r\n"]);
+        let has_comments = on_lines && random.chance(30);
+        // The end tag stands behind the last element.
+        let is_tight = on_lines && !has_comments && random.chance(20);
+        let count = 1 + random.below(5);
+        let (mut before, mut after) = ("<r>".to_owned(), "<r>".to_owned());
+        let (space, end) = match on_lines {
+            true => ("\n  ", "\n"),
+            false => ("", ""),
+        };
+        let mut edits = Vec::new();
+        // Often, all from some place on are gone.
+        let from = random.below(count + 1);
+        let mut is_last_gone = false;
+        for index in 0..count {
+            let name = format!("e{index}");
+            let old = element(random, &name, on_lines);
+            let comment = match random.below(3) {
+                0 if has_comments => " <!-- same line -->",
+                1 if has_comments => "\n  <!-- a line -->",
+                _ => "",
+            };
+            before += &format!("{space}{old}{comment}");
+            is_last_gone = random.chance(if index >= from { 95 } else { 20 });
+            if is_last_gone {
+                edits.push(format!("@@ xml delete /r/{name}\n"));
+                // Of a line with something else, that stays.
+                match comment.strip_prefix('\n') {
+                    Some(line) => after += &format!("\n{line}"),
+                    None if !comment.is_empty() => after += &format!("{space}{comment}"),
+                    None if is_tight && index + 1 == count => after += space,
+                    None => {}
+                }
+                continue;
+            }
+            let (new, stays) = match random.below(4) {
+                0 => {
+                    let new = format!("<{name} n=\"2\"/>");
+                    edits.push(format!("@@ xml set /r/{name}\n{new}\n"));
+                    (new, comment)
+                }
+                _ => (old, comment),
+            };
+            after += &format!("{space}{new}{stays}");
+        }
+        // Where the new ones go: before a comment on a line of its own.
+        let own_line = "\n  <!-- a line -->";
+        let behind = match before.ends_with(own_line) {
+            true => {
+                after.truncate(after.len() - own_line.len());
+                own_line
+            }
+            false => "",
+        };
+        let mut is_on_free_line = is_last_gone && is_tight;
+        let mut added = Vec::new();
+        for index in 0..=random.below(3) {
+            let new = element(random, &format!("n{index}"), false);
+            added.push(format!("@@ xml add /r\n{new}\n"));
+            after += if is_on_free_line { "" } else { space };
+            after += &new;
+            is_on_free_line = false;
+        }
+        let end = if is_tight { "" } else { end };
+        before += &format!("{end}</r>\n");
+        after += &format!("{behind}{end}</r>\n");
+        // Those that add keep their order among each other.
+        for edit in added {
+            let at = edits
+                .iter()
+                .rposition(|edit| edit.starts_with("@@ xml add"));
+            let at = at.map_or(0, |at| at + 1);
+            edits.insert(at + random.below(edits.len() + 1 - at), edit);
+        }
+        let input = edits.concat();
+        let before = before.replace('\n', line_break);
+        let found = edit("a.xml", before.as_bytes(), &input);
+        let found = found.unwrap_or_else(|error| panic!("case {case}: {error}\n{before}\n{input}"));
+        assert_eq!(
+            String::from_utf8(found).unwrap(),
+            after.replace('\n', line_break),
+            "case {case}\n{before}\n{input}"
+        );
     }
 }
 

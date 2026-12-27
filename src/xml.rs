@@ -647,6 +647,38 @@ pub fn append(text: &str, xml: &Xml, index: usize, bodies: &[&[String]]) -> (Ran
     }
 }
 
+/// Fits what `append` has made to changes of the last element, which can go
+/// with its line break. `others` are the ranges of all changes, and whether
+/// nothing takes their place. What is changed further is left to overlap.
+pub fn beside(
+    text: &str,
+    range: Range<usize>,
+    new: String,
+    others: impl IntoIterator<Item = (Range<usize>, bool)>,
+) -> (Range<usize>, String) {
+    let at = range.end;
+    let Some(lines) = new.strip_prefix('\n').filter(|_| range.is_empty()) else {
+        return (range, new);
+    };
+    for (other, is_gone) in others {
+        if other.start >= at {
+            continue;
+        }
+        // The same text, but behind the line break instead of before it.
+        if other.end == at + 1 && text[at..].starts_with('\n') {
+            return (at + 1..at + 1, format!("{lines}\n"));
+        }
+        // Something else stands on that line, so the space before it is left.
+        if other.end == at && is_gone && is_first_on_line(text, other.start) {
+            let line = text[..other.start].rfind('\n').map_or(0, |at| at + 1);
+            if let Some(rest) = lines.strip_prefix(&text[line..other.start]) {
+                return (range, rest.to_owned());
+            }
+        }
+    }
+    (range, new)
+}
+
 /// What to delete with an element: all of its lines if it stands alone there.
 pub fn removal(text: &str, range: Range<usize>) -> Range<usize> {
     let line_end = text[range.end..].find('\n').map(|at| range.end + at);

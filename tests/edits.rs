@@ -656,6 +656,72 @@ fn xml() {
     );
 }
 
+/// New elements take the place of the last ones.
+#[test]
+fn xml_is_added_where_the_last_element_goes() {
+    let xml = "<r>\n  <s n=\"a\">1</s>\n  <s n=\"b\">2</s>\n</r>\n";
+    let add = "@@ xml add /r\n<s n=\"c\">3</s>\n";
+    let delete = |name: &str| format!("@@ xml delete /r/s[@n=\"{name}\"]\n");
+    let after = "<r>\n  <s n=\"a\">1</s>\n  <s n=\"c\">3</s>\n</r>\n";
+    for input in [
+        format!("{add}{}", delete("b")),
+        format!("{}{add}", delete("b")),
+        // The same with text.
+        format!("{add}@@ delete\n  <s n=\"b\">2</s>\n"),
+        format!("@@ regex\n *<s n=\"b\">.*\\n\n@@ with\n{add}"),
+    ] {
+        check("a.xml", xml, &input, after);
+        let (xml, after) = (xml.replace('\n', "\r\n"), after.replace('\n', "\r\n"));
+        check("a.xml", &xml, &input, &after);
+    }
+    let all = format!("{}{add}{}{add}", delete("a"), delete("b"));
+    check(
+        "a.xml",
+        xml,
+        &all,
+        "<r>\n  <s n=\"c\">3</s>\n  <s n=\"c\">3</s>\n</r>\n",
+    );
+    check(
+        "a.xml",
+        "<r><s n=\"a\"/><s n=\"b\"/></r>\n",
+        &all,
+        "<r><s n=\"c\">3</s><s n=\"c\">3</s></r>\n",
+    );
+    for change in [
+        "@@ xml set /r/s[2]\n<s n=\"b\">9</s>\n",
+        "@@ xml text /r/s[2]\n9\n",
+    ] {
+        let after = xml.replace("2</s>\n", "9</s>\n  <s n=\"c\">3</s>\n");
+        check("a.xml", xml, &format!("{change}{add}"), &after);
+        check("a.xml", xml, &format!("{add}{change}"), &after);
+    }
+}
+
+#[test]
+fn xml_in_a_deleted_element_is_a_conflict() {
+    let xml = "<r>\n  <a/>\n  <p>\n    <s/>\n  </p>\n</r>\n";
+    for (add, delete) in [
+        ("xml add /r/p", "xml delete /r/p"),
+        ("xml add /r/p/s", "xml delete /r/p/s"),
+        ("xml add /r/p/s", "xml delete /r/p"),
+        ("xml add /r/a", "xml delete /r/a"),
+        ("xml add /r/p", "xml set /r/p\n<p/>"),
+        ("xml add /r", "delete\n    <s/>\n  </p>\n</r>"),
+    ] {
+        let (add, delete) = (format!("@@ {add}\n<n/>\n"), format!("@@ {delete}\n"));
+        for input in [format!("{add}{delete}"), format!("{delete}{add}")] {
+            refuse("a.xml", xml, &input, 2, "changes the same text as edit 1");
+        }
+    }
+    // Several at once, with one that goes into the element before them.
+    check(
+        "a.xml",
+        xml,
+        "@@ xml add /r\n<n/>\n@@ xml delete /r/p\n@@ xml add /r/a\n<m/>\n",
+        "<r>\n  <a>\n    <m/>\n  </a>\n  <n/>\n</r>\n",
+    );
+}
+
 #[test]
 fn android_apostrophes_get_a_warning() {
     let name = "res/values/strings.xml";
