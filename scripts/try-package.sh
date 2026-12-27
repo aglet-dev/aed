@@ -8,6 +8,11 @@ version=$2
 test "$("$package/aed" --version | tr -d '\r')" = "aed $version"
 test -s "$package/README.md"
 
+# `cmp` is not everywhere.
+is_now() {
+  test "$(od -c a.txt)" = "$(printf "$1" | od -c)"
+}
+
 directory=$(mktemp -d)
 cd "$directory"
 printf 'one\r\ntwo' > a.txt
@@ -19,8 +24,8 @@ $2
 AED
 cat output
 grep -q '^applied 1 edit in 1 file' output
-printf 'one\r\n$2' | cmp - a.txt
+is_now 'one\r\n$2'
 
 id=$(sed -n 's/.*(undo: \([a-z0-9]*\)).*/\1/p' output)
 "$package/aed" undo "$id" a.txt
-printf 'one\r\ntwo' | cmp - a.txt
+is_now 'one\r\ntwo'
