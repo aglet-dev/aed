@@ -100,6 +100,14 @@ jobs:
       # The grammars are C code.
       - if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # The usual linker marks functions that are only used if the system has
+      # them as needed, and then the program does not start with glibc 2.34. The
+      # LLD that comes with Rust does not. On x86_64, Rust uses it by itself.
+      - if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          lld=$(rustc --print sysroot)/lib/rustlib/$TARGET/bin/gcc-ld
+          test -x "$lld/ld.lld"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-B$lld" >> "$GITHUB_ENV"
       - run: cargo build --release --locked --target "$TARGET"
       - name: Pack
         run: |
@@ -141,8 +149,8 @@ jobs:
           }
           case "$TARGET" in
             *-linux-gnu)
-              # A weak version is not needed: it is of functions that Rust only
-              # uses if the system has them, to start a program.
+              # A weak version is not needed: Rust only uses these functions if the
+              # system has them.
               glibc=$(readelf -VW "$aed" | sed -n 's/.*Name: \(GLIBC_[0-9.]*\) *Flags: none.*/\1/p' |
                 sort -Vu | tail -n 1)
               echo "needs $glibc"
