@@ -303,14 +303,15 @@ fn a_name_that_nobody_knows_is_an_error() {
             "{error}"
         );
     }
-    // Such a directory would be made for a new file.
-    let error = session.refused(&["apply", "@Lib/new.txt"], create);
+    // Such a directory would be made for a new file. `@Lib` would also be `@lib`
+    // on systems where case does not matter.
+    let error = session.refused(&["apply", "@Other/new.txt"], create);
     assert!(
-        error.contains("there is no directory '@Lib' here"),
+        error.contains("there is no directory '@Other' here"),
         "{error}"
     );
-    session.done(&["apply", "./@Lib/new.txt"], create);
-    assert_eq!(session.all.text("here/@Lib/new.txt"), "x\n");
+    session.done(&["apply", "./@Other/new.txt"], create);
+    assert_eq!(session.all.text("here/@Other/new.txt"), "x\n");
     session.done(&["apply", "@new.txt"], create);
 
     let error = session.refused(&["apply", "@lib"], create);
