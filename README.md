@@ -41,7 +41,8 @@ src/main.rs | +1 -0
 It is the counterpart of [ard](https://github.com/aglet-dev/ard), which reads code within
 a character budget.
 
-**Status: early release.** Input and output may still change before 1.0.
+**Status:** `aed` supports Linux and macOS, on x86_64 and ARM64. There is a package for
+Windows as well. Input and output may still change before 1.0.
 
 ## Installing
 
@@ -49,21 +50,32 @@ Download the package for your system from the
 [releases](https://github.com/aglet-dev/aed/releases). It holds one program that needs
 nothing else.
 
-| System | Package |
-| :-- | :-- |
-| Linux, x86_64 | `x86_64-unknown-linux-musl.tar.gz`, for every distribution |
-| macOS, Apple silicon | `aarch64-apple-darwin.tar.gz` |
-| macOS, Intel | `x86_64-apple-darwin.tar.gz` |
-| Windows, x86_64 | `x86_64-pc-windows-msvc.zip` |
+| System | Package | Runs on |
+| :-- | :-- | :-- |
+| Linux, x86_64 | `x86_64-unknown-linux-musl.tar.gz` | Every distribution |
+| Linux, ARM64 | `aarch64-unknown-linux-musl.tar.gz` | Every distribution |
+| macOS, Apple silicon | `aarch64-apple-darwin.tar.gz` | macOS 11 or newer |
+| macOS, Intel | `x86_64-apple-darwin.tar.gz` | macOS 10.12 or newer |
+| Windows, x86_64 | `x86_64-pc-windows-msvc.zip` | |
 
-There is also a `x86_64-unknown-linux-gnu` package. It needs glibc 2.43, as in Ubuntu
-26.04, and has no advantage otherwise.
+For Linux, there are also `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. They
+need glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 or RHEL 9, and have no advantage
+otherwise.
+
+All tests run on each of these systems before a release: on Ubuntu, Windows and macOS 15 or
+newer. The Linux packages are also tried on Alpine, Debian 11 and AlmaLinux 9. The versions of
+macOS in the table are those that the programs are built for. Those before 15 are not tested.
 
 On Linux and macOS:
 
 ```sh
-version=0.3.0
-target=x86_64-unknown-linux-musl   # or the one for your Mac
+version=0.3.1
+case "$(uname -sm)" in
+  "Linux x86_64") target=x86_64-unknown-linux-musl ;;
+  "Linux aarch64") target=aarch64-unknown-linux-musl ;;
+  "Darwin arm64") target=aarch64-apple-darwin ;;
+  "Darwin x86_64") target=x86_64-apple-darwin ;;
+esac
 url=https://github.com/aglet-dev/aed/releases/download/v$version
 curl -fLO "$url/aed-$version-$target.tar.gz"
 curl -fLO "$url/SHA256SUMS"
@@ -74,7 +86,7 @@ mkdir -p ~/.local/bin
 mv "aed-$version-$target/aed" ~/.local/bin/
 ```
 
-On Windows, compare the output of `Get-FileHash aed-0.3.0-x86_64-pc-windows-msvc.zip` with
+On Windows, compare the output of `Get-FileHash aed-0.3.1-x86_64-pc-windows-msvc.zip` with
 the line in `SHA256SUMS`, unpack the file and move `aed.exe` to a directory on `PATH`.
 
 `~/.local/bin` has to be on `PATH`. If `aed --version` is not found, add
