@@ -29,3 +29,25 @@ is_now 'one\r\n$2'
 id=$(sed -n 's/.*(undo: \([a-z0-9]*\)).*/\1/p' output)
 "$package/aed" undo "$id" a.txt
 is_now 'one\r\ntwo'
+
+# Names of directories come from other programs, so this starts some. Nobody
+# knows this one, also where `ash` is a shell.
+if "$package/aed" replace two three @nowhere/a.txt 2> output; then exit 1; fi
+cat output
+grep -q "no directory has the name 'nowhere'" output
+
+# Windows does not start a script like that.
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exit 0 ;; esac
+mkdir bin lib
+cp a.txt lib/
+cat > bin/ash <<ASH
+#!/bin/sh
+case "\$1" in
+  --version) echo 'ash 0.6.3' ;;
+  status) echo '{"command":"status","data":{"slots":[{"name":"lib","dir":"$directory/lib"}]}}' ;;
+esac
+ASH
+chmod +x bin/ash
+PATH="$directory/bin:$PATH" "$package/aed" replace two three @lib/a.txt
+cd lib
+is_now 'one\r\nthree'

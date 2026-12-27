@@ -141,7 +141,10 @@ jobs:
           }
           case "$TARGET" in
             *-linux-gnu)
-              glibc=$(objdump -T "$aed" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)
+              # A weak version is not needed: it is of functions that Rust only
+              # uses if the system has them, to start a program.
+              glibc=$(readelf -VW "$aed" | sed -n 's/.*Name: \(GLIBC_[0-9.]*\) *Flags: none.*/\1/p' |
+                sort -Vu | tail -n 1)
               echo "needs $glibc"
               test "$(printf '%s\n' "$glibc" GLIBC_2.34 | sort -V | tail -n 1)" = GLIBC_2.34
               # Has glibc 2.34.
