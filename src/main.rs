@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use aed::names;
 use aed::problem::Problem;
 use aed::report;
 use aed::run::{self, Command, Request, Response};
@@ -28,7 +29,8 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Allow files in this directory instead of the current one
+    /// Allow files in this directory only, instead of the current one and those
+    /// of names such as @lib
     #[arg(long, global = true, value_name = "DIR")]
     root: Option<PathBuf>,
 
@@ -232,6 +234,11 @@ fn print(response: &Response) -> ExitCode {
     ExitCode::from(response.exit)
 }
 
+/// Whether an argument can be a file to change, rather than a text.
+fn is_file(path: &Path) -> bool {
+    path.exists() || names::split(path).is_some()
+}
+
 /// Puts `--` before the texts of `aed replace`, if one of them starts with a
 /// dash. `None` if that is not clear.
 fn marked_texts(args: &[OsString]) -> Option<Vec<OsString>> {
@@ -259,7 +266,7 @@ fn marked_texts(args: &[OsString]) -> Option<Vec<OsString>> {
     // A mistyped option would move all others by one, and then the new text
     // counts as a file.
     let files = texts.get(2..)?;
-    if (files.is_empty() && !has_file) || !files.iter().all(|file| Path::new(file).exists()) {
+    if (files.is_empty() && !has_file) || !files.iter().all(|file| is_file(Path::new(file))) {
         return None;
     }
     before.push("--".into());
@@ -329,10 +336,9 @@ fn request(cli: Cli) -> Result<Request, (Problem, bool)> {
                 return Err(fail("the text to replace is empty".to_owned()));
             }
             // As with other tools for editing, where the file comes first.
-            let is_there = |name: &Path| name.exists();
             if let [last] = files.as_slice()
-                && !is_there(last)
-                && is_there(Path::new(&old))
+                && !is_file(last)
+                && Path::new(&old).exists()
             {
                 return Err(fail(format!(
                     "the files come last: aed replace OLD NEW {old}"

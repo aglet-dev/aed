@@ -39,7 +39,8 @@ src/main.rs | +1 -0
   mark, the end of the file, permissions, owner and access lists.
 
 It is the counterpart of [ard](https://github.com/aglet-dev/ard), which reads code within
-a character budget.
+a character budget. [ash](https://github.com/aglet-dev/ash) runs builds and tests. Each works
+without the other two.
 
 **Status:** `aed` supports Linux and macOS, on x86_64 and ARM64. There is a package for
 Windows as well. Input and output may still change before 1.0.
@@ -144,6 +145,7 @@ and `@@ replace all` changes every match.
 Nothing is written unless every edit matches. If it fails, do not send all of it
 again: run the `aed retry` command that it prints, with only the correction.
 To move a function or type, use `@@ move` instead of typing it again.
+For another repository, name it once with `ash bind lib ../lib`, then use `@lib/src/a.rs`.
 One short change: `aed replace 'old' 'new' file`. Run `aed skills apply` once for the
 other edits, such as new files, and `aed --help` for the other commands.
 ````
@@ -235,10 +237,47 @@ result without writing it.
 | Option | Meaning |
 | :-- | :-- |
 | `--json` | One JSON object as output |
-| `--root DIR` | The directory that all files have to be in, instead of the current one |
+| `--root DIR` | The directory that all files have to be in, instead of the current one and those with a [name](#files-in-other-directories) |
 | `--allow-generated` | Edit lock files and generated files |
 | `--encoding NAME` | Encoding of files that are not UTF-8 or UTF-16, such as `gbk` |
 | `--max-chars N` | Characters of changed lines to print, 2000 by default. Also `AED_MAX_CHARS` |
+
+### Files in other directories
+
+`aed` changes files in the current directory. For others, there are two ways:
+
+```console
+$ ash bind lib ../lib                                 # once
+$ aed replace 'limit = 200' 'limit = 100' @lib/src/a.rs
+applied 1 edit in 1 file, +1 -1 (undo: k3f9m)
+@lib/src/a.rs | +1 -1 | @lib is /home/me/lib
+  12 - let limit = 200;
+  12 + let limit = 100;
+$ aed replace 'limit = 200' 'limit = 100' ../api/src/a.rs --root ../api
+applied 1 edit in 1 file, +1 -1 (undo: q9a7v)
+../api/src/a.rs | +1 -1
+  12 - let limit = 200;
+  12 + let limit = 100;
+to undo: aed undo q9a7v ../api/src/a.rs --root ../api
+```
+
+- **Names** come from [ash](https://github.com/aglet-dev/ash), or from
+  [ard](https://github.com/aglet-dev/ard) if it has `ard bind`. They belong to one session.
+  `aed` only asks for them, and only if a path starts with one. They work wherever a path does,
+  also in `@@ file` and `@@ move`, and in `aed retry` and `aed undo`.
+- **A name needs no `--root`.** Somebody has chosen the directory with `bind`, and `@lib` in the
+  command says that it is meant. It allows this directory only, and only for files given with the
+  name: `@lib/../x` is refused, and so are a link that leads out of it and `../lib/a.rs`.
+  [Protected files](#protected-files) stay protected.
+- **`--root` is a limit for names, too.** With it, files have to be in that directory, however
+  they are given.
+- **A name that is not known is an error,** and no new directory. So is one that `ash` and `ard`
+  have for different directories, and one for a directory that is gone. If a name has moved to
+  another directory since, `aed retry` and `aed undo` say so and change nothing.
+- If there is something called `@lib` in the current directory, write `./@lib/a.rs` for it. As long as
+  no directory has that name, `@types/a.ts` works without it.
+- A rule such as `Bash(aed replace *)` allows changes in directories with a name, as it does with
+  `--root`. The output says once which directory each name stands for.
 
 ### Moving code
 
@@ -415,6 +454,8 @@ written unless the code is 0 or 6.
 Every change prints an id. `aed undo k3f9m src/limits.rs src/main.rs` puts the files back as
 they were before it, byte by byte, and removes files that it made.
 
+- If it needs an option as well, such as `--root`, the change ends with a line that has the whole
+  command, after `to undo:`.
 - All files of the change have to be named. If you leave some out, or do not know the id any
   more, the message has the whole command: try `aed undo src/main.rs`.
 - **If a file was changed since, nothing is undone,** by whomever it was. If that was `aed`, the
@@ -453,7 +494,7 @@ file has there. `data.undo` and `data.retry` are commands as lists of arguments,
 
 | File | Can it be allowed? |
 | :-- | :-- |
-| Anything outside of the current directory, also through a symbolic link | `--root DIR` |
+| Anything outside of the current directory, also through a symbolic link | `--root DIR`, or a [name](#files-in-other-directories) for the directory |
 | Anything in `.git` or `.jj` | No |
 | `.env`, `.env.*`, `*.env`, `.envrc`, also with a `~` at the end, except examples such as `.env.example` | No |
 | Lock files such as `Cargo.lock`, `package-lock.json`, `go.sum` or any `*.lock` | `--allow-generated` |

@@ -12,15 +12,16 @@ use crate::batch::Batch;
 use crate::change::Change;
 use crate::checks;
 use crate::document::{Charset, Document, LineEnding, MAX_BYTES};
-use crate::guard::{Guard, Target, marked_line, plain};
+use crate::guard::{self, Guard, Target, marked_line, plain};
 use crate::kept::{self, Kind};
+use crate::names;
 use crate::plan::{self, Done, Plan, Source, plural};
 use crate::problem::{Code, Exit, Problem, exit_of};
 use crate::report::{self, Data, EditData, FileData, HitData, MAX_HITS, Outcome, Status};
 use crate::script::{self, DEFAULT_MARK, Edit};
 use crate::store::{self, Failure, Locked};
 use crate::syntax;
-use crate::undo::{Record, Standing};
+use crate::undo::{FileRecord, Record, Standing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -387,11 +388,52 @@ fn forget_undo(data: &mut Data) {
 }
 
 /// The path of a recorded file, as it is named from here.
-fn here(record: &Record, shown: &str, real: &Path) -> PathBuf {
+fn here(record: &Record, file: &FileRecord) -> PathBuf {
+    let shown = Path::new(&file.shown);
+    // The name can stand for another directory by now, or for none.
+    let is_right =
+        || names::split(shown).is_none() || guard::real(shown).as_ref() == Some(&file.real);
     match std::fs::canonicalize(".") {
-        Ok(directory) if directory == record.directory => PathBuf::from(shown),
-        _ => plain(real),
+        Ok(directory) if directory == record.directory && is_right() => shown.to_owned(),
+        _ => plain(&file.real),
     }
+}
+
+/// The whole command that takes a recorded change back, from here.
+fn undo_command(request: &Request, id: &str, record: &Record) -> Option<String> {
+    let files: Vec<PathBuf> = record.files.iter().map(|file| here(record, file)).collect();
+    let is_enough = |root: Option<&Path>| {
+        let guard = Guard::new(root, true);
+        guard.is_ok_and(|guard| {
+            let mut checked = files.iter().map(|path| guard.check(path));
+            !checked.any(|one| one.is_err_and(|problem| problem.code == Code::OutsideRoot))
+        })
+    };
+    let mut request = request.clone();
+    if !is_enough(request.root.as_deref()) {
+        let of_change = record.root.as_deref().map(plain);
+        let roots = of_change.into_iter().chain(common_directory(record));
+        let root = roots.into_iter().find(|root| is_enough(Some(root)));
+        request.root = root.or(request.root);
+    }
+    ard::resume::command_line(&arguments(&request, "undo", id, files))
+}
+
+/// The directory that all files of a change are in. `None` if only the topmost
+/// one has them all.
+fn common_directory(record: &Record) -> Option<PathBuf> {
+    let mut parents = record.files.iter().filter_map(|file| file.real.parent());
+    let mut common = parents.next()?;
+    for parent in parents {
+        while !parent.starts_with(common) {
+            common = common.parent()?;
+        }
+    }
+    // It may not be there any more.
+    while !common.is_dir() {
+        common = common.parent()?;
+    }
+    common.parent().map(|_| plain(common))
 }
 
 /// How a recorded file was read. `None` if it says so itself.
@@ -417,12 +459,7 @@ fn newer_work(request: &Request, target: &Target) -> String {
             .position(|file| file.real == target.real);
         index.is_some_and(|index| record.standing(index, Some(&now)) == Standing::Changed)
     });
-    let command = newer.and_then(|(id, _, record)| {
-        let files = record.files.iter();
-        let files = files.map(|file| here(&record, &file.shown, &file.real));
-        let args = arguments(request, "undo", &id, files.collect());
-        ard::resume::command_line(&args)
-    });
+    let command = newer.and_then(|(id, _, record)| undo_command(request, &id, &record));
     match command {
         Some(command) => {
             format!("was changed after that by aed; to take that back first: {command}")
@@ -440,7 +477,10 @@ fn unknown_change(request: &Request, id: &str) -> Problem {
         .iter()
         .map(PathBuf::as_path)
         .chain([Path::new(id)]);
-    let given: Vec<PathBuf> = given.filter_map(|path| store::resolve(path).ok()).collect();
+    let given: Vec<PathBuf> = given
+        .filter_map(guard::real)
+        .filter(|path| path.exists())
+        .collect();
     let here_now = std::fs::canonicalize(".").unwrap_or_default();
     let found = Record::all().into_iter().filter(|(_, _, record)| {
         let mut files = record.files.iter();
@@ -451,10 +491,7 @@ fn unknown_change(request: &Request, id: &str) -> Problem {
         }
     });
     let lines = found.take(MAX_LISTED).filter_map(|(id, age, record)| {
-        let files = record.files.iter();
-        let files = files.map(|file| here(&record, &file.shown, &file.real));
-        let args = arguments(request, "undo", &id, files.collect());
-        let command = ard::resume::command_line(&args)?;
+        let command = undo_command(request, &id, &record)?;
         Some(format!("\n  {}: {command}", kept::ago(age)))
     });
     let lines: Vec<String> = lines.collect();
@@ -509,6 +546,13 @@ fn corrected(request: &Request, work: &mut Work) -> Result<Vec<Edit>, Vec<Proble
             plain(&batch.directory).display()
         ))]);
     }
+    if let Some((name, before, now)) = batch.other_name(&request.files) {
+        return Err(vec![Problem::usage(format!(
+            "'@{name}' was {} for these edits and is {} now; if they are for the latter, give them to 'aed apply' again",
+            plain(&before).display(),
+            plain(&now).display()
+        ))]);
+    }
     let input = match io::stdin().is_terminal() {
         true => String::new(),
         false => read_input_soon()?,
@@ -538,6 +582,8 @@ fn save_undo(
     changed().next()?;
     let result = std::fs::canonicalize(".").and_then(|directory| {
         let mut record = Record::new(directory);
+        let root = request.root.as_ref().map(std::fs::canonicalize);
+        record.root = root.transpose()?;
         for ((file, before), change) in changed() {
             let after = (!change.is_deleted).then_some(change.new_bytes.as_slice());
             let described = data.files.iter().find(|one| one.path == change.shown);
@@ -574,21 +620,24 @@ fn undo(request: &Request, data: &mut Data) -> Result<String, Vec<Problem>> {
     let Some(record) = record else {
         return Err(vec![unknown_change(request, id)]);
     };
-    let names = || {
-        record
-            .files
-            .iter()
-            .map(|file| here(&record, &file.shown, &file.real))
-    };
-    let command = || {
-        let args = arguments(request, "undo", id, names().collect());
-        ard::resume::command_line(&args).unwrap_or_default()
-    };
+    let command = || undo_command(request, id, &record).unwrap_or_default();
     if request.files.is_empty() {
         let message = format!("name the files that it changes back as well: {}", command());
         return Err(vec![Problem::usage(message)]);
     }
-    let targets = check_paths(request)?;
+    let targets = check_paths(request).map_err(|mut problems| {
+        // A name can be gone, but the files are still known.
+        let is_unknown = |problem: &Problem| {
+            let path = problem.path.as_deref().map(Path::new);
+            path.is_some_and(|path| names::split(path).is_some() && names::find(path).is_err())
+        };
+        if problems.iter().all(is_unknown)
+            && let Some(last) = problems.last_mut()
+        {
+            last.message += &format!("\nthe files of '{id}', without names: {}", command());
+        }
+        problems
+    })?;
     let is_named = |real: &Path| targets.iter().any(|target| target.real == real);
     let is_recorded = |real: &Path| record.files.iter().any(|file| file.real == real);
     if !record.files.iter().all(|file| is_named(&file.real))
@@ -729,6 +778,8 @@ fn check_paths(request: &Request) -> Result<Vec<Target>, Vec<Problem>> {
 fn root_hint(request: &Request, guard: &Guard) -> String {
     let mut common = guard.root().to_owned();
     for path in &request.files {
+        let named = names::find(path).ok().flatten();
+        let path = named.as_ref().map_or(path, |named| &named.whole);
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());
@@ -951,9 +1002,7 @@ fn describe_files(
         let ending = document.and_then(Document::line_ending);
         FileData {
             path: file.target.shown.clone(),
-            resolved_path: file
-                .target
-                .is_linked
+            resolved_path: (file.target.is_linked || file.target.name.is_some())
                 .then(|| plain(&file.target.real).to_string_lossy().into_owned()),
             status,
             outcome: match (is_writing, status) {
@@ -1161,7 +1210,17 @@ fn finish(
     start: &str,
     undo: Option<String>,
 ) -> String {
-    let notes: Vec<String> = files.iter().map(note).collect();
+    let mut notes: Vec<String> = files.iter().map(note).collect();
+    let mut known: Vec<&str> = Vec::new();
+    for (file, note) in files.iter().zip(&mut notes) {
+        // Whoever reads this may not know, so it is said once.
+        if let Some((name, directory)) = &file.target.name
+            && !known.contains(&name.as_str())
+        {
+            known.push(name);
+            let _ = write!(note, " | @{name} is {}", plain(directory).display());
+        }
+    }
     let mut text = String::new();
     let is_cut = if request.is_json {
         for ((file, change), old) in data.files.iter_mut().zip(changes).zip(befores) {
@@ -1240,6 +1299,16 @@ fn finish(
         }
     }
     push_warnings(&mut text, &data.warnings);
+    // The id and the files are not enough then.
+    let needs_more = |args: &&Vec<String>| {
+        request.root.is_some() || args.iter().any(|arg| arg == "--allow-generated")
+    };
+    if let Some(args) = data.undo.as_ref().filter(needs_more) {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        if let Some(command) = ard::resume::command_line(&args) {
+            let _ = writeln!(text, "to undo: {command}");
+        }
+    }
     text
 }
 

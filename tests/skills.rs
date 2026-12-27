@@ -61,6 +61,8 @@ fn the_skill_of_the_program_is_short_and_leads_to_the_others() {
         "`aed skills apply`",
         "`aed skills COMMAND`",
         "Exit codes: 0",
+        "\n## With the other two, if they are installed\n",
+        " @lib/src/a.rs ",
         "`--max-chars N`",
     ] {
         assert!(skill.contains(part), "{part}");
@@ -231,7 +233,12 @@ fn examples(skill: &str) -> Vec<(Vec<String>, String)> {
 fn project() -> Workspace {
     let a = "use std::io;\n\nfn parse_header() {\n    step(1);\n    step(2);\n}\n\nimpl Reader {\n    fn open() {\n        let limit = 200;\n    }\n}\n\nfn old_name() {\n    a.b(a.b);\n}\n";
     let b = "use std::io;\n\nimpl Reader {\n    fn open() {}\n\n    fn close() {}\n}\n\nfn b() {\n    old_name();\n}\n";
-    Workspace::with(&[("src/a.rs", a.as_bytes()), ("src/b.rs", b.as_bytes())])
+    Workspace::with(&[
+        ("src/a.rs", a.as_bytes()),
+        ("src/b.rs", b.as_bytes()),
+        // A path that starts with a name can be a usual one, too.
+        ("@lib/src/a.rs", b"old\n"),
+    ])
 }
 
 #[test]

@@ -1,11 +1,13 @@
 //! The edits of a command that failed, kept so that `aed retry` needs only what
 //! has to be different.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::kept::{self, Kind};
+use crate::names;
 use crate::problem::{Code, Problem};
 use crate::script::{self, Body, Corrections, Draft, Edit, Form, Op, Target, Written};
 
@@ -18,6 +20,9 @@ pub struct Batch {
     /// Where the command ran, since the paths count from there.
     pub directory: PathBuf,
     pub files: Vec<String>,
+    /// What the names in the paths stood for.
+    #[serde(default)]
+    names: BTreeMap<String, PathBuf>,
     edits: Vec<Kept>,
     /// Numbers of edits whose text could not be read.
     pub missing: Vec<usize>,
@@ -53,6 +58,7 @@ impl Batch {
             version: VERSION,
             directory,
             edits: kept.collect(),
+            names: names::in_paths(files.iter().map(Path::new)),
             files,
             missing: Vec::new(),
             failed: Vec::new(),
@@ -74,6 +80,16 @@ impl Batch {
             return Err(failed("another version of aed has kept them".to_owned()));
         }
         Ok(Some(batch))
+    }
+
+    /// A name in these paths that stood for another directory when the edits were
+    /// kept, with that one and the new one.
+    pub fn other_name(&self, paths: &[PathBuf]) -> Option<(String, PathBuf, PathBuf)> {
+        let now = names::in_paths(paths.iter().map(PathBuf::as_path));
+        now.into_iter().find_map(|(name, now)| {
+            let before = self.names.get(&name).filter(|before| **before != now)?;
+            Some((name, before.clone(), now))
+        })
     }
 
     /// Returns the id. An older one stays the same.
