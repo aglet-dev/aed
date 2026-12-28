@@ -2407,10 +2407,13 @@ impl<'a> Planner<'a> {
             };
             let bodies: Vec<&[String]> = added.iter().map(|(_, body)| body.as_slice()).collect();
             let (range, new) = xml::append(text, file, index, &bodies);
+            let others = self.patches[source].iter();
+            let others = others.map(|patch| (patch.start..patch.end, patch.new.is_empty()));
+            let (place, new) = xml::beside(text, range.clone(), new, others);
             let edits: Vec<usize> = added.iter().map(|(edit, _)| *edit).collect();
             self.patches[source].push(Patch {
-                start: range.start,
-                end: range.end,
+                start: place.start,
+                end: place.end,
                 new,
                 edit: edits[0],
             });
